@@ -32,7 +32,6 @@ namespace v8 {
 namespace internal {
 
 namespace heap {
-class HeapTester;
 class TestCodePageAllocatorScope;
 }  // namespace heap
 
@@ -98,9 +97,6 @@ class V8_EXPORT_PRIVATE Space : public BaseSpace {
   }
 
   virtual NormalPage* InitializePage(MutablePage* chunk) { UNREACHABLE(); }
-
-  virtual void NotifyBlackAreaCreated(size_t size) {}
-  virtual void NotifyBlackAreaDestroyed(size_t size) {}
 
   FreeList* free_list() { return free_list_.get(); }
 

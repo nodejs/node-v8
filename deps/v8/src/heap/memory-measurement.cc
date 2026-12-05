@@ -12,8 +12,10 @@
 #include "src/heap/incremental-marking.h"
 #include "src/heap/marking-worklist.h"
 #include "src/logging/counters.h"
+#include "src/objects/instance-type-inl.h"
 #include "src/objects/js-array-buffer-inl.h"
 #include "src/objects/js-promise-inl.h"
+#include "src/objects/string-inl.h"
 #include "src/tasks/task-utils.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -222,7 +224,7 @@ std::vector<Address> MemoryMeasurement::StartProcessing() {
   processing_ = std::move(received_);
   for (const auto& request : processing_) {
     DirectHandle<WeakFixedArray> contexts = request.contexts;
-    const uint32_t contexts_len = contexts->ulength().value();
+    const uint32_t contexts_len = contexts->length().value();
     for (uint32_t i = 0; i < contexts_len; i++) {
       Tagged<HeapObject> context;
       if (contexts->get(i).GetHeapObject(&context)) {
@@ -346,7 +348,7 @@ void MemoryMeasurement::ReportResults() {
     v8::LocalVector<v8::Context> contexts(
         reinterpret_cast<v8::Isolate*>(isolate_));
     std::vector<size_t> size_in_bytes;
-    const uint32_t contexts_len = request.contexts->ulength().value();
+    const uint32_t contexts_len = request.contexts->length().value();
     DCHECK_EQ(request.sizes.size(), contexts_len);
     for (uint32_t i = 0; i < contexts_len; i++) {
       Tagged<HeapObject> raw_context;
@@ -403,7 +405,13 @@ void NativeContextStats::IncrementExternalSize(Address context, Tagged<Map> map,
     }
   } else {
     DCHECK(InstanceTypeChecker::IsExternalString(instance_type));
-    external_size = Cast<ExternalString>(object)->ExternalPayloadSize();
+    // The ExternalString may have concurrently transitioned to a ThinString on
+    // the main thread since `map` was loaded, so only cast to `String` and read
+    // the encoding from `instance_type`.
+    size_t length_multiplier =
+        InstanceTypeChecker::IsTwoByteString(instance_type) ? i::kShortSize
+                                                            : kCharSize;
+    external_size = Cast<String>(object)->length() * length_multiplier;
   }
   size_by_context_[context] += external_size;
 }

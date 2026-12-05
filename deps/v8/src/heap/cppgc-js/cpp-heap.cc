@@ -30,6 +30,7 @@
 #include "src/heap/cppgc-internal/marker.h"
 #include "src/heap/cppgc-internal/marking-state.h"
 #include "src/heap/cppgc-internal/marking-visitor.h"
+#include "src/heap/cppgc-internal/memory.h"
 #include "src/heap/cppgc-internal/metric-recorder.h"
 #include "src/heap/cppgc-internal/object-allocator.h"
 #include "src/heap/cppgc-internal/page-memory.h"
@@ -51,7 +52,6 @@
 #include "src/heap/heap.h"
 #include "src/heap/incremental-marking.h"
 #include "src/heap/marking-worklist.h"
-#include "src/heap/minor-mark-sweep.h"
 #include "src/heap/traced-handles-marking-visitor.h"
 #include "src/init/v8.h"
 #include "src/profiler/heap-profiler.h"
@@ -243,10 +243,10 @@ void FatalOutOfMemoryHandlerImpl(const std::string& reason, SourceLocation,
   auto* cpp_heap = static_cast<v8::internal::CppHeap*>(heap);
   auto* isolate = cpp_heap->isolate();
   DCHECK_NOT_NULL(isolate);
-  if (v8_flags.heap_snapshot_on_oom && !isolate->has_active_deserializer()) {
+  if (v8_flags.heap_snapshot_on_oom) {
     cppgc::internal::ClassNameAsHeapObjectNameScope names_scope(
         cpp_heap->AsBase());
-    isolate->heap()->heap_profiler()->WriteSnapshotToDiskAfterGC();
+    isolate->heap()->WriteSnapshotToDiskAfterGC();
   }
   V8::FatalProcessOutOfMemory(isolate, reason.c_str());
 }
@@ -581,6 +581,20 @@ class SweepingOnMutatorThreadForGlobalHandlesScope final {
   DisallowJSObjectModification no_js_object_modification_;
 };
 
+class WeakProcessingForGlobalHandlesScope final {
+ public:
+  explicit WeakProcessingForGlobalHandlesScope(TracedHandles& traced_handles)
+      : traced_handles_(traced_handles) {
+    traced_handles_.SetIsProcessingWeakness(true);
+  }
+  ~WeakProcessingForGlobalHandlesScope() {
+    traced_handles_.SetIsProcessingWeakness(false);
+  }
+
+ private:
+  TracedHandles& traced_handles_;
+};
+
 class SweepingOnMutatorThreadForGlobalHandlesObserver final
     : public cppgc::internal::Sweeper::SweepingOnMutatorThreadObserver {
  public:
@@ -656,6 +670,10 @@ void CppHeap::AttachIsolate(Isolate* isolate) {
   SetMetricRecorder(std::make_unique<MetricRecorderAdapter>(*this));
   oom_handler().SetCustomHandler(&FatalOutOfMemoryHandlerImpl);
   UpdateGCCapabilitiesFromFlags();
+  if (v8_flags.cppgc_decommit_free_memory &&
+      cppgc::internal::CanPurgeMemory()) {
+    set_purge_memory_mode(cppgc::internal::PurgeMemoryMode::kDecommit);
+  }
   sweeping_on_mutator_thread_observer_ =
       std::make_unique<SweepingOnMutatorThreadForGlobalHandlesObserver>(
           *this, *isolate_);
@@ -708,8 +726,14 @@ void CppHeap::DetachIsolate() {
     detached_override_stack_state_ = heap_->overridden_stack_state();
     override_stack_state_scope_.reset();
   }
+
+  // Clear remembered V8->C++ references so a detached CppHeap does not keep
+  // stale entries from this isolate.
+  ResetCrossHeapRememberedSet();
+
   isolate_ = nullptr;
   heap_ = nullptr;
+  static_cast<CppgcPlatformAdapter*>(platform())->SetIsolate(nullptr);
   // Any future garbage collections will ignore the V8->C++ references.
   oom_handler().SetCustomHandler(nullptr);
   // Enter no GC scope.
@@ -882,12 +906,8 @@ void CppHeap::InitializeMarking(
 namespace {
 MarkingWorklists::Local* GetV8MarkingWorklists(
     Isolate* isolate, cppgc::internal::CollectionType collection_type) {
-  auto* heap = isolate->heap();
-  if (collection_type == cppgc::internal::CollectionType::kMajor) {
-    return heap->mark_compact_collector()->local_marking_worklists();
-  } else {
-    return heap->minor_mark_sweep_collector()->local_marking_worklists();
-  }
+  DCHECK_EQ(cppgc::internal::CollectionType::kMajor, collection_type);
+  return isolate->heap()->mark_compact_collector()->local_marking_worklists();
 }
 }  // namespace
 
@@ -1025,21 +1045,23 @@ void CppHeap::FinishMarkingAndProcessWeakness() {
 
   {
     cppgc::subtle::DisallowGarbageCollectionScope disallow_gc_scope(*this);
+    std::optional<WeakProcessingForGlobalHandlesScope> global_handles_scope;
     if (isolate_) {
       DCHECK(!AllowJavascriptExecution::IsAllowed(isolate_));
       DCHECK(!AllowJSObjectModification::IsAllowed(isolate_));
+      global_handles_scope.emplace(*isolate_->traced_handles());
     }
     marker_->LeaveAtomicPause();
   }
   marker_.reset();
 
-  if (isolate_) {
-    // The size is used for recomputing the global heap limit.
-    used_size_ = stats_collector_->marked_bytes();
-    // Force a check next time increased memory is reported. This allows for
-    // setting limits close to actual heap sizes.
-    allocated_size_limit_for_check_ = 0;
+  // The size is used for recomputing the global heap limit.
+  used_size_ = stats_collector_->marked_bytes();
+  // Force a check next time increased memory is reported. This allows for
+  // setting limits close to actual heap sizes.
+  allocated_size_limit_for_check_ = 0;
 
+  if (isolate_) {
     RecordEmbedderMarkingSpeed(isolate_->heap()->tracer(),
                                stats_collector_->marking_time(), used_size_);
   }
@@ -1156,7 +1178,7 @@ void CppHeap::ReportBufferedAllocationSizeIfPossible() {
             heap->main_thread_local_heap(),
             heap->GCFlagsForIncrementalMarking(),
             kGCCallbackScheduleIdleGarbageCollection);
-        if (heap->incremental_marking()->IsMajorMarking()) {
+        if (heap->incremental_marking()->IsMarking()) {
           if (heap->AllocationLimitOvershotByLargeMargin()) {
             heap->FinalizeIncrementalMarkingAtomically(
                 i::GarbageCollectionReason::kExternalFinalize);
@@ -1215,6 +1237,24 @@ void CppHeap::CollectGarbageForTesting(CollectionType collection_type,
     CompactAndSweep();
     FinishAtomicSweepingIfRunning();
   });
+}
+
+void CppHeap::CollectGarbageOnReleaseForTesting() {
+  DCHECK_NULL(isolate_);
+  DCHECK(!IsMarking());
+  // Finalizers must run now, even if a test forced incremental sweeping.
+  force_incremental_sweeping_for_testing_ = false;
+  // A precise atomic GC, so that only persistents keep objects alive.
+  InitializeMarking(CollectionType::kMajor, /*schedule=*/nullptr,
+                    GarbageCollectionFlagValues::kForced);
+  StartMarking();
+  EnterFinalPause(StackState::kNoHeapPointers);
+  EnterProcessGlobalAtomicPause();
+  CHECK(AdvanceMarking(v8::base::TimeDelta::Max(), SIZE_MAX,
+                       StackState::kNoHeapPointers));
+  FinishMarkingAndProcessWeakness();
+  CompactAndSweep();
+  FinishAtomicSweepingIfRunning();
 }
 
 void CppHeap::EnableDetachedGarbageCollectionsForTesting() {
@@ -1439,11 +1479,11 @@ std::optional<int> CppHeap::UpdateAllocationTimeout() {
 #endif  // V8_ENABLE_ALLOCATION_TIMEOUT
 
 void CppHeap::ResetCrossHeapRememberedSet() {
-  if (!generational_gc_supported()) {
+  if (!generational_gc_supported() || !isolate_) {
+    // The set is only filled with young generation, and emptied on detach.
     DCHECK(cross_heap_remembered_set_.IsEmpty());
     return;
   }
-  DCHECK(isolate_);
   cross_heap_remembered_set_.Reset(*isolate_);
 }
 

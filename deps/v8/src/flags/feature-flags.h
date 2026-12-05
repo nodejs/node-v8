@@ -74,9 +74,9 @@
                                                                                \
   JS_FEATURE(js_source_phase_imports, "source phase imports")                  \
                                                                                \
-  IF_SPARKPLUG_PLUS_ENABLED(INTERNAL_FEATURE, sparkplug_inline_smi,            \
-                            "inline the Smi fast path of embedded feedback "   \
-                            "operations into JS baseline code")                \
+  INTERNAL_FEATURE(sparkplug_inline_smi,                                       \
+                   "inline the Smi fast path of embedded feedback "            \
+                   "operations into JS baseline code")                         \
                                                                                \
   /* Instruction Tracing tool convention (early prototype, might change) */    \
   /* Tool convention: https://github.com/WebAssembly/tool-conventions */       \
@@ -119,10 +119,6 @@
 // being moved to the staging phase.
 #define FOREACH_PRE_STAGED_FEATURE_FLAG(JS_FEATURE, WASM_FEATURE,              \
                                         INTERNAL_FEATURE) /*   (80 columns) */ \
-                                                                               \
-  /* V8 side owner: leszeks */                                                 \
-  INTERNAL_FEATURE(always_specialize_for_script_context,                       \
-                   "always specialize for script contexts in optimized code")  \
                                                                                \
   /* Reference-Typed Strings Proposal. */                                      \
   /* https://github.com/WebAssembly/stringref */                               \
@@ -167,8 +163,15 @@
                                                                                \
   JS_FEATURE(js_defer_import_eval, "defer import eval")                        \
                                                                                \
-  JS_FEATURE(js_regexp_buffer_boundaries,                                      \
-             "RegExp \\A \\z \\Z buffer boundary assertions")                  \
+  JS_FEATURE(js_iterator_chunking, "iterator chunking")                        \
+                                                                               \
+  /* https://crbug.com/408032143 */                                            \
+  JS_FEATURE(js_nonextensible_applies_to_private,                              \
+             "non-extensibility includes private fields")                      \
+                                                                               \
+  /* V8 side owner: leszeks */                                                 \
+  INTERNAL_FEATURE(always_specialize_for_script_context,                       \
+                   "always specialize for script contexts in optimized code")  \
                                                                                \
   /* Custom Descriptors proposal. */                                           \
   /* https://github.com/WebAssembly/custom-descriptors */                      \
@@ -220,6 +223,9 @@
   JS_FEATURE(js_iterator_includes, "Iterator.prototype.includes")              \
                                                                                \
   JS_FEATURE(js_import_text, "import text")                                    \
+                                                                               \
+  JS_FEATURE(js_regexp_buffer_boundaries,                                      \
+             "RegExp \\A \\z \\Z buffer boundary assertions")                  \
                                                                                \
   /* Legacy exception handling proposal. */                                    \
   /* https://github.com/WebAssembly/exception-handling */                      \

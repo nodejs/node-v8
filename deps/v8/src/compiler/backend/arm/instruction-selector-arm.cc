@@ -777,7 +777,9 @@ void VisitStoreCommon(InstructionSelector* selector, OpIndex node,
 
   if (write_barrier_kind != kNoWriteBarrier &&
       !v8_flags.disable_write_barriers) {
-    DCHECK(CanBeTaggedPointer(rep));
+    DCHECK(CanBeTaggedPointer(rep) ||
+           (write_barrier_kind == kSkippedWriteBarrier &&
+            rep == MachineRepresentation::kTaggedSigned));
     AddressingMode addressing_mode;
     InstructionOperand inputs[3];
     size_t input_count = 0;
@@ -801,6 +803,8 @@ void VisitStoreCommon(InstructionSelector* selector, OpIndex node,
         code = kArchAtomicStoreSkippedWriteBarrier;
         code |= AtomicMemoryOrderField::encode(*atomic_order);
       }
+      code |=
+          CheckSmiField::encode(rep == MachineRepresentation::kTaggedSigned);
     } else {
       RecordWriteMode record_write_mode =
           WriteBarrierKindToRecordWriteMode(write_barrier_kind);
@@ -816,7 +820,9 @@ void VisitStoreCommon(InstructionSelector* selector, OpIndex node,
 
     InstructionOperand temps[1];
     size_t temp_count = 0;
-    if (write_barrier_kind == kSkippedWriteBarrier) {
+    // The inline Smi check doesn't need a scratch register.
+    if (write_barrier_kind == kSkippedWriteBarrier &&
+        !CheckSmiField::decode(code)) {
       temps[temp_count++] = g.TempRegister();
     }
 
@@ -1808,7 +1814,10 @@ void InstructionSelector::VisitFloat64Add(OpIndex node) {
   ArmOperandGenerator g(this);
   const FloatBinopOp& add = this->Get(node).template Cast<FloatBinopOp>();
   const Operation& lhs = this->Get(add.left());
-  if (lhs.Is<Opmask::kFloat64Mul>() && CanCover(node, add.left())) {
+  // VMLA.f64 has the multiplication on the RHS, so we cannot use it if we need
+  // deterministic NaN patterns.
+  if (!ensure_deterministic_nan_ && lhs.Is<Opmask::kFloat64Mul>() &&
+      CanCover(node, add.left())) {
     const FloatBinopOp& mul = lhs.Cast<FloatBinopOp>();
     Emit(kArmVmlaF64, g.DefineSameAsFirst(node), g.UseRegister(add.right()),
          g.UseRegister(mul.left()), g.UseRegister(mul.right()));
@@ -1828,7 +1837,11 @@ void InstructionSelector::VisitFloat32Sub(OpIndex node) {
   ArmOperandGenerator g(this);
   const FloatBinopOp& sub = this->Get(node).template Cast<FloatBinopOp>();
   const Operation& rhs = this->Get(sub.right());
-  if (rhs.Is<Opmask::kFloat32Mul>() && CanCover(node, sub.right())) {
+  // VMLS.f32 computes FPAdd(d, FPNeg(FPMul(n, m))), which flips the sign bit of
+  // a NaN product unlike separate VMUL + VSUB. Disable it if we need
+  // deterministic NaN patterns.
+  if (!ensure_deterministic_nan_ && rhs.Is<Opmask::kFloat32Mul>() &&
+      CanCover(node, sub.right())) {
     const FloatBinopOp& mul = rhs.Cast<FloatBinopOp>();
     Emit(kArmVmlsF32, g.DefineSameAsFirst(node), g.UseRegister(sub.left()),
          g.UseRegister(mul.left()), g.UseRegister(mul.right()));
@@ -1841,7 +1854,11 @@ void InstructionSelector::VisitFloat64Sub(OpIndex node) {
   ArmOperandGenerator g(this);
   const FloatBinopOp& sub = this->Get(node).template Cast<FloatBinopOp>();
   const Operation& rhs = this->Get(sub.right());
-  if (rhs.Is<Opmask::kFloat64Mul>() && CanCover(node, sub.right())) {
+  // VMLS.f64 computes FPAdd(d, FPNeg(FPMul(n, m))), which flips the sign bit of
+  // a NaN product unlike separate VMUL + VSUB. Disable it if we need
+  // deterministic NaN patterns.
+  if (!ensure_deterministic_nan_ && rhs.Is<Opmask::kFloat64Mul>() &&
+      CanCover(node, sub.right())) {
     const FloatBinopOp& mul = rhs.Cast<FloatBinopOp>();
     Emit(kArmVmlsF64, g.DefineSameAsFirst(node), g.UseRegister(sub.left()),
          g.UseRegister(mul.left()), g.UseRegister(mul.right()));

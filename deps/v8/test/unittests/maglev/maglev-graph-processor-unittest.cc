@@ -14,6 +14,7 @@
 #include "src/maglev/maglev-ir-inl.h"
 #include "src/maglev/maglev-ir.h"
 #include "src/maglev/maglev-reducer-inl.h"
+#include "test/common/flag-utils.h"
 #include "test/unittests/maglev/maglev-test.h"
 
 namespace v8 {
@@ -24,7 +25,7 @@ class MaglevGraphProcessorTest : public TestWithNativeContextAndZone {
  public:
   template <typename Function>
   void RunSubgraphTest(Function&& body) {
-    i::v8_flags.allow_natives_syntax = true;
+    i::v8_flags.allow_natives_syntax.Set(true);
     HandleScope scope(isolate());
     const char* script = R"(
       function f(a) { return a; }
@@ -51,10 +52,100 @@ class MaglevGraphProcessorTest : public TestWithNativeContextAndZone {
     ASSERT_FALSE(graph->blocks().empty());
     BasicBlock* block = graph->blocks()[0];
     reducer.set_current_block(block);
-    reducer.set_known_node_aspects(zone()->New<KnownNodeAspects>(zone()));
+    reducer.set_known_node_aspects(KnownNodeAspects::New(graph->kna_pool()));
 
     body(reducer, block);
 
+    persistent_scope.Detach();
+  }
+
+  struct AliasTestContext {
+    Graph* graph;
+    compiler::JSHeapBroker* broker;
+    MaglevReducer<MaglevGraphOptimizer>& reducer;
+    BasicBlock* entry_block;
+    MergePointInterpreterFrameState* non_loop_merge;
+    LoopMergePointInterpreterFrameState* loop_merge;
+    BasicBlock* int_block;
+    ValueNode* int_node;
+    ValueNode* ctx;
+    ValueNode* obj;
+  };
+
+  template <typename Function>
+  void RunAliasTest(Function&& body) {
+    i::v8_flags.allow_natives_syntax.Set(true);
+    HandleScope scope(isolate());
+    const char* script = R"(
+      function f(a) {
+        let x = 1;
+        if (a) { x = 2; }
+        for (let i = 0; i < a; i++) {}
+        return x + (a & 7);
+      }
+      %PrepareFunctionForOptimization(f);
+      f(0);
+      f(1);
+      f(2);
+      (f)
+    )";
+    Handle<JSFunction> function = RunJS<JSFunction>(script);
+    auto info =
+        MaglevCompilationInfo::New(isolate(), function, BytecodeOffset::None());
+    Graph* graph = Graph::New(info.get());
+    compiler::CurrentHeapBrokerScope current_broker(info->broker());
+    PersistentHandlesScope persistent_scope(isolate());
+    MaglevGraphBuilder graph_builder(isolate()->AsLocalIsolate(),
+                                     info->toplevel_compilation_unit(), graph);
+    ASSERT_TRUE(graph_builder.Build());
+
+    ReachableExceptionHandlerTracker tracker(graph);
+    RecomputeKnownNodeAspectsProcessor kna_processor(graph, tracker);
+    MaglevGraphOptimizer optimizer(graph, kna_processor);
+    MaglevReducer<MaglevGraphOptimizer> reducer(
+        &optimizer, graph, info->toplevel_compilation_unit());
+
+    [&]() {
+      BasicBlock* entry_block = graph->blocks()[0];
+      MergePointInterpreterFrameState* non_loop_merge = nullptr;
+      LoopMergePointInterpreterFrameState* loop_merge = nullptr;
+      BasicBlock* int_block = nullptr;
+      ValueNode* int_node = nullptr;
+      for (BasicBlock* block : graph->blocks()) {
+        if (block->has_state()) {
+          if (block->is_loop()) {
+            loop_merge = block->state()->AsLoopHeader();
+          } else if (!block->is_exception_handler_block()) {
+            non_loop_merge = block->state();
+          }
+        }
+        if (!block->is_dead()) {
+          for (Node* node : block->nodes()) {
+            if (auto* bitwise_and = node->TryCast<Int32BitwiseAnd>()) {
+              int_node = bitwise_and;
+              int_block = block;
+            }
+          }
+        }
+      }
+      ASSERT_NE(non_loop_merge, nullptr);
+      ASSERT_NE(loop_merge, nullptr);
+      ASSERT_NE(int_node, nullptr);
+      ASSERT_NE(int_block, nullptr);
+      ASSERT_FALSE(graph->parameters().empty());
+
+      reducer.set_current_block(entry_block);
+      reducer.set_known_node_aspects(KnownNodeAspects::New(graph->kna_pool()));
+      ValueNode* ctx = reducer.AddNewNodeNoInputConversion<InitialValue>(
+          {}, interpreter::Register::current_context(), NodeType::kContext);
+      ValueNode* obj = graph->parameters().front();
+
+      AliasTestContext test_ctx{
+          graph,      info->broker(), reducer,  entry_block, non_loop_merge,
+          loop_merge, int_block,      int_node, ctx,         obj};
+      body(test_ctx);
+      reducer.FlushNodesToBlock();
+    }();
     persistent_scope.Detach();
   }
 };
@@ -123,10 +214,141 @@ class SecondBackwardProcessor {
   EventRecorder* recorder_;
 };
 
+struct TestInserter {
+  MaglevReducer<MaglevGraphOptimizer>& reducer;
+  Node* trigger;
+  Node* splice_trigger;
+  ControlNode* control_trigger;
+  ValueNode* one;
+  ValueNode* two;
+  ValueNode* three;
+  ValueNode* four;
+  int trigger_visits = 0;
+  Node* batch1 = nullptr;
+  Node* batch2 = nullptr;
+  Node* pre_splice = nullptr;
+  Node* in_splice = nullptr;
+  Node* in_splice_2 = nullptr;
+  Node* ctrl_inserted = nullptr;
+  BasicBlock* exit_block = nullptr;
+
+  void PreProcessGraph(Graph*) {}
+  void PostProcessGraph(Graph*) {}
+  BlockProcessResult PreProcessBasicBlock(BasicBlock* b) {
+    reducer.set_current_block(b);
+    return BlockProcessResult::kContinue;
+  }
+  BlockProcessResult PostProcessBasicBlock(BasicBlock*) {
+    reducer.FlushNodesToBlock();
+    return BlockProcessResult::kContinue;
+  }
+  void PostPhiProcessing() {}
+  auto& new_nodes_at() { return reducer.new_nodes_at(); }
+  auto& new_nodes_at_end() { return reducer.new_nodes_at_end(); }
+  bool HasPendingSplice() const { return reducer.HasPendingSplice(); }
+  auto TakePendingSplice() { return reducer.TakePendingSplice(); }
+
+  ProcessResult Process(NodeBase* node, const ProcessingState& state) {
+    if (node == trigger) {
+      reducer.SetNewNodePosition(BasicBlockPosition::At(state.node_index()));
+      if (trigger_visits++ == 0) {
+        batch1 = reducer.AddNewNodeNoInputConversion<Float64Add>({one, one});
+        return ProcessResult::kRevisit;
+      }
+      batch2 = reducer.AddNewNodeNoInputConversion<Float64Add>({one, three});
+      return ProcessResult::kContinue;
+    }
+    if (node == splice_trigger) {
+      if (pre_splice != nullptr) {
+        // BasicBlock::Split places the rewritten Identity at the start of the
+        // tail moved to splice.exit; remove it there just like the optimizer.
+        return ProcessResult::kRemove;
+      }
+      reducer.SetNewNodePosition(BasicBlockPosition::At(state.node_index()));
+      pre_splice =
+          reducer.AddNewNodeNoInputConversion<Float64Add>({three, three});
+      {
+        Subgraph<MaglevGraphOptimizer> sg(&reducer, 0);
+        in_splice =
+            reducer.AddNewNodeNoInputConversion<Float64Add>({four, four});
+      }
+      {
+        // Sequential sibling Subgraph while pre-splice `new_nodes_at_` is still
+        // buffered and un-flushed.
+        Subgraph<MaglevGraphOptimizer> sg2(&reducer, 0);
+        in_splice_2 =
+            reducer.AddNewNodeNoInputConversion<Float64Add>({two, four});
+      }
+      splice_trigger->Cast<ValueNode>()->OverwriteWithIdentityTo(one);
+      return ProcessResult::kRemove;
+    }
+    if (node == control_trigger) {
+      exit_block = state.block();
+      reducer.SetNewNodePosition(BasicBlockPosition::End());
+      ctrl_inserted =
+          reducer.AddNewNodeNoInputConversion<Float64Add>({three, four});
+      return ProcessResult::kContinue;
+    }
+    return ProcessResult::kContinue;
+  }
+};
+
+struct TestDefaultObserver {
+  std::vector<NodeBase*> seen{};
+  void PreProcessGraph(Graph*) {}
+  void PostProcessGraph(Graph*) {}
+  BlockProcessResult PreProcessBasicBlock(BasicBlock*) {
+    return BlockProcessResult::kContinue;
+  }
+  BlockProcessResult PostProcessBasicBlock(BasicBlock*) {
+    return BlockProcessResult::kContinue;
+  }
+  void PostPhiProcessing() {}
+  ProcessResult Process(NodeBase* node, const ProcessingState&) {
+    seen.push_back(node);
+    return ProcessResult::kContinue;
+  }
+};
+
+struct TestInsertedObserver : TestDefaultObserver {
+  static constexpr bool kVisitInsertedNodes = true;
+};
+
+struct TestTruncateInserter {
+  MaglevReducer<MaglevGraphOptimizer>& reducer;
+  Node* truncate_trigger;
+  ValueNode* one;
+  Node* pre_truncate = nullptr;
+
+  void PreProcessGraph(Graph*) {}
+  void PostProcessGraph(Graph*) {}
+  BlockProcessResult PreProcessBasicBlock(BasicBlock* b) {
+    reducer.set_current_block(b);
+    return BlockProcessResult::kContinue;
+  }
+  BlockProcessResult PostProcessBasicBlock(BasicBlock*) {
+    reducer.FlushNodesToBlock();
+    return BlockProcessResult::kContinue;
+  }
+  void PostPhiProcessing() {}
+  auto& new_nodes_at() { return reducer.new_nodes_at(); }
+  auto& new_nodes_at_end() { return reducer.new_nodes_at_end(); }
+
+  ProcessResult Process(NodeBase* node, const ProcessingState& state) {
+    if (node == truncate_trigger) {
+      reducer.SetNewNodePosition(BasicBlockPosition::At(state.node_index()));
+      pre_truncate =
+          reducer.AddNewNodeNoInputConversion<Float64Add>({one, one});
+      return ProcessResult::kTruncateBlock;
+    }
+    return ProcessResult::kContinue;
+  }
+};
+
 }  // namespace
 
 TEST_F(MaglevGraphProcessorTest, GraphBackwardMultiProcessorOrder) {
-  i::v8_flags.allow_natives_syntax = true;
+  i::v8_flags.allow_natives_syntax.Set(true);
   HandleScope scope(isolate());
   const char* script = R"(
     function f(a, b) { return a + b; }
@@ -170,18 +392,20 @@ TEST_F(MaglevGraphProcessorTest, LoopHeaderAvailableExpressions) {
         reducer.AddNewNodeNoInputConversion<Float64Add>({value, value});
     std::array<ValueNode*, 1> load_inputs{object};
     std::array<ValueNode*, 2> pure_inputs{value, value};
-    KnownNodeAspects backedge(zone());
+    KnownNodeAspects::Ptr backedge =
+        KnownNodeAspects::New(reducer.graph()->kna_pool());
     for (bool loop_has_effects : {false, true}) {
       for (bool stale : {false, true}) {
-        KnownNodeAspects forward(zone());
-        forward.AddExpression(1, load);
-        forward.AddExpression(2, pure);
-        if (stale) forward.increment_effect_epoch();
-        forward.MergeForLoop(backedge, zone(), nullptr, loop_has_effects);
+        KnownNodeAspects::Ptr forward =
+            KnownNodeAspects::New(reducer.graph()->kna_pool());
+        forward->AddExpression(1, load);
+        forward->AddExpression(2, pure);
+        if (stale) forward->increment_effect_epoch();
+        forward->MergeForLoop(*backedge, zone(), nullptr, loop_has_effects);
         EXPECT_EQ(
             !loop_has_effects && !stale ? load : nullptr,
-            forward.FindExpression<LoadDataViewByteLength>(1, load_inputs));
-        EXPECT_EQ(pure, forward.FindExpression<Float64Add>(2, pure_inputs));
+            forward->FindExpression<LoadDataViewByteLength>(1, load_inputs));
+        EXPECT_EQ(pure, forward->FindExpression<Float64Add>(2, pure_inputs));
       }
     }
     reducer.FlushNodesToBlock();
@@ -252,13 +476,153 @@ TEST_F(MaglevGraphProcessorTest, SubgraphEmptyTopLevelWithNestedNonEmpty) {
           }
         }
 
-        // Destruction of top_sg restored outer node buffer and flushed it
-        // during splice creation.
-        EXPECT_EQ(original_nodes_size + 1, block->nodes().size());
+        // Destruction of top_sg restores the outer node buffer without flushing
+        // yet so NodeMultiProcessor can forward unvisited pre-splice nodes
+        // before PostProcessBasicBlock flushes them after splitting.
+        EXPECT_EQ(original_nodes_size, block->nodes().size());
+        EXPECT_EQ(1u, reducer.new_nodes_at().size() +
+                          reducer.new_nodes_at_end().size());
         EXPECT_TRUE(reducer.HasPendingSplice());
 
         reducer.FlushNodesToBlock();
+        EXPECT_EQ(original_nodes_size + 1, block->nodes().size());
+        EXPECT_TRUE(reducer.new_nodes_at().empty());
+        EXPECT_TRUE(reducer.new_nodes_at_end().empty());
       });
+}
+
+TEST_F(MaglevGraphProcessorTest, GraphMultiProcessorForwardsInsertedNodes) {
+  RunSubgraphTest([&](MaglevReducer<MaglevGraphOptimizer>& reducer,
+                      BasicBlock* block) {
+    Graph* graph = reducer.graph();
+    ValueNode* one = reducer.GetFloat64Constant(1.0);
+    ValueNode* two = reducer.GetFloat64Constant(2.0);
+    ValueNode* three = reducer.GetFloat64Constant(3.0);
+    ValueNode* four = reducer.GetFloat64Constant(4.0);
+    size_t prefix_size = block->nodes().size();
+    auto* trigger = reducer.AddNewNodeNoInputConversion<Float64Add>({one, two});
+    auto* splice_trigger =
+        reducer.AddNewNodeNoInputConversion<Float64Add>({two, two});
+    reducer.FlushNodesToBlock();
+    ControlNode* control_trigger = block->control_node();
+
+    TestInserter inserter{reducer, trigger, splice_trigger, control_trigger,
+                          one,     two,     three,          four};
+    TestDefaultObserver skipped;
+    TestInsertedObserver observed;
+    GraphMultiProcessor<TestInserter&, TestDefaultObserver&,
+                        TestInsertedObserver&>
+        processor(inserter, skipped, observed);
+    processor.ProcessGraph(graph);
+
+    ASSERT_NE(inserter.batch1, nullptr);
+    ASSERT_NE(inserter.batch2, nullptr);
+    ASSERT_NE(inserter.pre_splice, nullptr);
+    ASSERT_NE(inserter.in_splice, nullptr);
+    ASSERT_NE(inserter.in_splice_2, nullptr);
+    ASSERT_NE(inserter.ctrl_inserted, nullptr);
+    ASSERT_NE(inserter.exit_block, nullptr);
+    EXPECT_NE(inserter.exit_block, block);
+
+    auto pos = [&](const std::vector<NodeBase*>& v, NodeBase* n) {
+      return std::find(v.begin(), v.end(), n);
+    };
+
+    // Opted-in observer sees both revisit batches in order before `trigger`,
+    // followed by pre-splice insert, sequential sibling splices, control
+    // insert, and the control.
+    std::vector<NodeBase*> expected_order = {
+        inserter.batch1,        inserter.batch2,    trigger,
+        inserter.pre_splice,    inserter.in_splice, inserter.in_splice_2,
+        inserter.ctrl_inserted, control_trigger,
+    };
+    for (NodeBase* n : expected_order) {
+      EXPECT_EQ(std::count(observed.seen.begin(), observed.seen.end(), n), 1);
+    }
+    for (size_t i = 1; i < expected_order.size(); ++i) {
+      EXPECT_LT(pos(observed.seen, expected_order[i - 1]),
+                pos(observed.seen, expected_order[i]));
+    }
+    EXPECT_EQ(pos(observed.seen, splice_trigger), observed.seen.end());
+
+    // Exact final placement in `block` (pre-splice appended by
+    // PostProcessBasicBlock via FlushNodesToBlock).
+    std::vector<Node*> block_tail;
+    for (size_t i = prefix_size; i < block->nodes().size(); ++i) {
+      if (block->nodes()[i] != nullptr) block_tail.push_back(block->nodes()[i]);
+    }
+    EXPECT_EQ(block_tail, (std::vector<Node*>{inserter.batch1, inserter.batch2,
+                                              trigger, inserter.pre_splice}));
+
+    // Second sibling splice's node and control-node insert live in `exit_block`
+    // in order, with `splice_trigger` removed.
+    std::vector<Node*> exit_nodes;
+    for (Node* n : inserter.exit_block->nodes()) {
+      if (n != nullptr) exit_nodes.push_back(n);
+    }
+    EXPECT_EQ(exit_nodes, (std::vector<Node*>{inserter.in_splice_2,
+                                              inserter.ctrl_inserted}));
+
+    // Default (no kVisitInsertedNodes) skips all buffered inserts (At and End),
+    // while still visiting regular nodes, spliced nodes, and controls.
+    for (NodeBase* buffered : {
+             static_cast<NodeBase*>(inserter.batch1),
+             static_cast<NodeBase*>(inserter.batch2),
+             static_cast<NodeBase*>(inserter.pre_splice),
+             static_cast<NodeBase*>(inserter.ctrl_inserted),
+         }) {
+      EXPECT_EQ(pos(skipped.seen, buffered), skipped.seen.end());
+    }
+    EXPECT_NE(pos(skipped.seen, trigger), skipped.seen.end());
+    EXPECT_EQ(std::count(skipped.seen.begin(), skipped.seen.end(),
+                         inserter.in_splice),
+              1);
+    EXPECT_EQ(std::count(skipped.seen.begin(), skipped.seen.end(),
+                         inserter.in_splice_2),
+              1);
+    EXPECT_EQ(
+        std::count(skipped.seen.begin(), skipped.seen.end(), control_trigger),
+        1);
+  });
+}
+
+TEST_F(MaglevGraphProcessorTest,
+       GraphMultiProcessorForwardsInsertedNodesOnTruncate) {
+  RunSubgraphTest([&](MaglevReducer<MaglevGraphOptimizer>& reducer,
+                      BasicBlock* block) {
+    Graph* graph = reducer.graph();
+    ValueNode* one = reducer.GetFloat64Constant(1.0);
+    ValueNode* two = reducer.GetFloat64Constant(2.0);
+    size_t prefix_size = block->nodes().size();
+    auto* truncate_trigger =
+        reducer.AddNewNodeNoInputConversion<Float64Add>({one, two});
+    auto* dead_tail =
+        reducer.AddNewNodeNoInputConversion<Float64Add>({two, two});
+    reducer.FlushNodesToBlock();
+
+    TestTruncateInserter inserter{reducer, truncate_trigger, one};
+    TestInsertedObserver downstream;
+    GraphMultiProcessor<TestTruncateInserter&, TestInsertedObserver&> processor(
+        inserter, downstream);
+    processor.ProcessGraph(graph);
+
+    ASSERT_NE(inserter.pre_truncate, nullptr);
+    EXPECT_EQ(std::count(downstream.seen.begin(), downstream.seen.end(),
+                         inserter.pre_truncate),
+              1);
+    EXPECT_EQ(std::find(downstream.seen.begin(), downstream.seen.end(),
+                        truncate_trigger),
+              downstream.seen.end());
+    EXPECT_EQ(
+        std::find(downstream.seen.begin(), downstream.seen.end(), dead_tail),
+        downstream.seen.end());
+
+    std::vector<Node*> block_tail;
+    for (size_t i = prefix_size; i < block->nodes().size(); ++i) {
+      if (block->nodes()[i] != nullptr) block_tail.push_back(block->nodes()[i]);
+    }
+    EXPECT_EQ(block_tail, (std::vector<Node*>{inserter.pre_truncate}));
+  });
 }
 
 TEST_F(MaglevGraphProcessorTest, SubgraphAbruptExit) {
@@ -276,6 +640,171 @@ TEST_F(MaglevGraphProcessorTest, SubgraphAbruptExit) {
         // Destructor of abrupt exit subgraph completes cleanly.
         EXPECT_EQ(block, reducer.current_block());
       });
+}
+
+TEST_F(MaglevGraphProcessorTest, KnownNodeAspectsPropertyAliasNormalization) {
+  RunAliasTest([&](AliasTestContext& t) {
+    auto* load_elem =
+        t.reducer.AddNewNodeNoInputConversion<LoadFixedArrayElement>(
+            {t.obj, t.int_node}, LoadType::kUnknown);
+    ValueNode* val1 = t.reducer.GetSmiConstant(1);
+
+    Phi* phi_obj =
+        Node::New<Phi>(zone(), 1, t.non_loop_merge, interpreter::Register(0));
+    phi_obj->set_input(0, t.obj);
+    ASSERT_TRUE(phi_obj->IsAlias());
+
+    Phi* phi_index =
+        Node::New<Phi>(zone(), 1, t.non_loop_merge, interpreter::Register(1));
+    phi_index->set_input(0, t.int_node);
+    ASSERT_TRUE(phi_index->IsAlias());
+
+    KnownNodeAspects::Ptr kna = KnownNodeAspects::New(t.graph->kna_pool());
+    kna->RecordLoadedProperty(PropertyConstness::kMutable,
+                              PropertyKey::Elements(), phi_obj, val1);
+    EXPECT_EQ(kna->TryFindLoadedProperty(t.obj, PropertyKey::Elements()), val1);
+    EXPECT_EQ(kna->TryFindLoadedProperty(phi_obj, PropertyKey::Elements()),
+              val1);
+
+    kna->RecordTaggedKeyedProperty(phi_obj, t.int_node, load_elem);
+    EXPECT_EQ(kna->TryFindTaggedKeyedProperty(t.obj, phi_index), load_elem);
+
+    Phi* loop_obj =
+        Node::New<Phi>(zone(), 1, t.loop_merge, interpreter::Register(2));
+    loop_obj->set_input(0, t.obj);
+    ASSERT_FALSE(loop_obj->IsAlias());
+
+    kna->RecordLoadedProperty(PropertyConstness::kMutable,
+                              PropertyKey::TypedArrayLength(), loop_obj, val1);
+    t.loop_merge->clear_is_loop();
+    ASSERT_TRUE(loop_obj->IsAlias());
+
+    kna->UnwrapAliasesInKeys();
+    EXPECT_EQ(
+        kna->TryFindLoadedProperty(t.obj, PropertyKey::TypedArrayLength()),
+        val1);
+  });
+}
+
+TEST_F(MaglevGraphProcessorTest, KnownNodeAspectsContextAliasNormalization) {
+  RunAliasTest([&](AliasTestContext& t) {
+    ValueNode* val1 = t.reducer.GetSmiConstant(1);
+    ValueNode* val2 = t.reducer.GetSmiConstant(2);
+
+    Phi* phi_ctx =
+        Node::New<Phi>(zone(), 1, t.non_loop_merge, interpreter::Register(0));
+    phi_ctx->set_input(0, t.ctx);
+    ASSERT_TRUE(phi_ctx->IsAlias());
+
+    KnownNodeAspects::Ptr kna = KnownNodeAspects::New(t.graph->kna_pool());
+    kna->RecordContextSlotStore(t.graph, phi_ctx, 8, val1, kMaybeAssigned);
+    EXPECT_NE(kna->may_have_aliasing_contexts(),
+              KnownNodeAspects::ContextSlotLoadsAlias::kAlways);
+    EXPECT_EQ(kna->TryGetContextCachedValue(t.ctx, 8, kMaybeAssigned), val1);
+    EXPECT_EQ(kna->TryGetContextCachedValue(phi_ctx, 8, kMaybeAssigned), val1);
+    kna->UpdateMayHaveAliasingContexts(t.broker, isolate()->AsLocalIsolate(),
+                                       phi_ctx);
+    EXPECT_NE(kna->may_have_aliasing_contexts(),
+              KnownNodeAspects::ContextSlotLoadsAlias::kAlways);
+
+    Phi* loop_ctx =
+        Node::New<Phi>(zone(), 1, t.loop_merge, interpreter::Register(1));
+    loop_ctx->set_input(0, t.ctx);
+    ASSERT_FALSE(loop_ctx->IsAlias());
+
+    KnownNodeAspects::Ptr kna_dead = KnownNodeAspects::New(t.graph->kna_pool());
+    kna_dead->RecordContextSlotStore(t.graph, loop_ctx, 12, val1,
+                                     kMaybeAssigned);
+    kna_dead->RecordContextSlotStore(t.graph, loop_ctx, 16, val1,
+                                     kMaybeAssigned);
+
+    t.loop_merge->clear_is_loop();
+    ASSERT_TRUE(loop_ctx->IsAlias());
+
+    LoopEffects loop_effects(0, zone());
+    loop_effects.context_slot_written.insert({t.ctx, 16});
+    KnownNodeAspects::Ptr header_kna = kna_dead->CloneForLoopHeader(
+        /*optimistic_initial_state=*/true, &loop_effects);
+    header_kna->UnwrapAliasesInKeys();
+    EXPECT_EQ(header_kna->TryGetContextCachedValue(t.ctx, 16, kMaybeAssigned),
+              nullptr);
+
+    kna_dead->RecordContextSlotStore(t.graph, loop_ctx, 12, val2,
+                                     kMaybeAssigned);
+    EXPECT_EQ(kna_dead->TryGetContextCachedValue(t.ctx, 12, kMaybeAssigned),
+              val2);
+    kna_dead->UnwrapAliasesInKeys();
+    // Stale `loop_ctx` was cleared to nullptr, so colliding with `val2` drops
+    // the entry deterministically regardless of pointer order.
+    EXPECT_EQ(kna_dead->TryGetContextCachedValue(t.ctx, 12, kMaybeAssigned),
+              nullptr);
+  });
+}
+
+TEST_F(MaglevGraphProcessorTest, AlternativeNodesAndCseAliasNormalization) {
+  RunAliasTest([&](AliasTestContext& t) {
+    ValueNode* val1 = t.reducer.GetSmiConstant(1);
+    ValueNode* val2 = t.reducer.GetSmiConstant(2);
+
+    Phi* phi_obj =
+        Node::New<Phi>(zone(), 1, t.non_loop_merge, interpreter::Register(0));
+    phi_obj->set_input(0, t.obj);
+    ASSERT_TRUE(phi_obj->IsAlias());
+
+    NodeInfo::AlternativeNodes alts_lhs;
+    NodeInfo::AlternativeNodes alts_rhs;
+    alts_lhs.set_tagged(phi_obj);
+    alts_rhs.set_tagged(t.obj);
+    alts_lhs.MergeWith(alts_rhs);
+    EXPECT_EQ(alts_lhs.tagged(), t.obj);
+
+    NodeInfo::AlternativeNodes alts_mismatch_lhs;
+    NodeInfo::AlternativeNodes alts_mismatch_rhs;
+    alts_mismatch_lhs.set_tagged(val1);
+    alts_mismatch_rhs.set_tagged(val2);
+    alts_mismatch_lhs.MergeWith(alts_mismatch_rhs);
+    EXPECT_EQ(alts_mismatch_lhs.tagged(), nullptr);
+
+    FlagScope<bool> cse_scope(&v8_flags.maglev_cse, true);
+    auto* eq1 =
+        t.reducer.AddNewNodeNoInputConversion<TaggedEqual>({t.obj, val1});
+    auto* eq2 =
+        t.reducer.AddNewNodeNoInputConversion<TaggedEqual>({phi_obj, val1});
+    EXPECT_EQ(eq1, eq2);
+  });
+}
+
+TEST_F(MaglevGraphProcessorTest, NodeRangesAliasNormalization) {
+  RunAliasTest([&](AliasTestContext& t) {
+    NodeRanges ranges(t.graph);
+    ranges.ProcessGraph();
+
+    Phi* phi_int =
+        Node::New<Phi>(zone(), 1, t.non_loop_merge, interpreter::Register(0));
+    phi_int->set_input(0, t.int_node);
+    ASSERT_TRUE(phi_int->IsAlias());
+
+    Range int_range = ranges.Get(t.int_block, t.int_node);
+    EXPECT_EQ(int_range, Range(0, 7));
+    EXPECT_EQ(ranges.Get(t.int_block, phi_int), int_range);
+
+    Phi* phi_obj =
+        Node::New<Phi>(zone(), 1, t.non_loop_merge, interpreter::Register(1));
+    phi_obj->set_input(0, t.obj);
+    ASSERT_TRUE(phi_obj->IsAlias());
+
+    ranges.AddLessEqualConstraint(t.int_block, t.int_node, t.obj);
+    EXPECT_TRUE(ranges.IsLessEqualConstraint(t.int_block, phi_int, phi_obj));
+
+    Phi* loop_int =
+        Node::New<Phi>(zone(), 1, t.loop_merge, interpreter::Register(2));
+    loop_int->set_input(0, t.int_node);
+    ASSERT_FALSE(loop_int->IsAlias());
+    ranges.AddLessEqualConstraint(t.entry_block, loop_int, t.obj);
+    t.loop_merge->clear_is_loop();
+    ASSERT_TRUE(loop_int->IsAlias());
+    EXPECT_TRUE(ranges.IsLessEqualConstraint(t.entry_block, t.int_node, t.obj));
+  });
 }
 
 }  // namespace maglev

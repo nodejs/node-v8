@@ -9,7 +9,7 @@
 #include <sstream>
 
 #include "src/base/logging.h"
-#include "src/common/synchronization-point-support.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/compiler/js-heap-broker.h"
 #include "src/compiler/pipeline-statistics.h"
 #include "src/flags/flags.h"
@@ -84,12 +84,12 @@ bool TurbolevFrontendPipeline::TurbolevPhaseMatchesFilter(
   return false;
 }
 
-
 TurbolevFrontendPipeline::TurbolevFrontendPipeline(PipelineData* data,
                                                    Linkage* linkage)
     : data_(*data),
       compilation_info_(maglev::MaglevCompilationInfo::NewForTurbolev(
           data->isolate(), data->broker(), data->info()->closure(),
+          data->info()->shared_info(), data->info()->bytecode_array(),
           data->info()->osr_offset(),
           data->info()->function_context_specializing(),
           data->info()->debug_name())) {
@@ -343,11 +343,11 @@ struct PrePhiUntaggingPhase {
     maglev::GraphMultiProcessor<maglev::MaglevGraphOptimizer&,
                                 maglev::ReachableExceptionHandlerTracker&,
                                 maglev::RecomputeKnownNodeAspectsProcessor&,
-                                maglev::RecomputePhiUseHintsProcessor,
-                                maglev::BoundsCheckEliminationProcessor>
+                                maglev::BoundsCheckEliminationProcessor,
+                                maglev::RecomputePhiUseHintsProcessor>
         optimization_pass(optimizer, exception_handler_tracker, kna_processor,
-                          maglev::RecomputePhiUseHintsProcessor{graph->zone()},
-                          maglev::BoundsCheckEliminationProcessor{graph});
+                          maglev::BoundsCheckEliminationProcessor{graph},
+                          maglev::RecomputePhiUseHintsProcessor{graph->zone()});
     optimization_pass.ProcessGraph(graph);
 
     // Remove unreachable blocks if we have any.
@@ -368,6 +368,7 @@ struct PostHocPhase {
     }
     // Escape analysis.
     maglev::GraphMultiProcessor<maglev::ReturnedValueRepresentationSelector,
+                                maglev::DeoptCheckpointRemovalProcessor,
                                 maglev::AnyUseMarkingProcessor>
         processor(
             maglev::AnyUseMarkingProcessor{!v8_flags.turbolev_escape_analysis});
@@ -464,6 +465,11 @@ std::optional<maglev::Graph*> TurbolevFrontendPipeline::Run() {
   if (V8_UNLIKELY(v8_flags.print_turbolev_inline_functions)) {
     PrintInliningTreeDebugInfo();
   }
+#if defined(V8_FUZZILLI) || defined(V8_REDLINE)
+  if (v8_flags.fuzzilli_enable_optimized_code_coverage) {
+    graph_->ExtractOptimizedCodeCoverage();
+  }
+#endif
   return graph_;
 }
 

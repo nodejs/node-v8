@@ -324,7 +324,7 @@ void RegExpMacroAssemblerRISCV::CheckNotBackReferenceIgnoreCase(
     __ BranchShort(&fail, eq, a3, Operand(247 - 224));
 
     __ bind(&loop_check);
-    __ Branch(&loop, lt, a0, Operand(a1));
+    __ Branch(&loop, Uless, a0, Operand(a1));
     __ jmp(&success);
 
     __ bind(&fail);
@@ -441,7 +441,7 @@ void RegExpMacroAssemblerRISCV::CheckNotBackReference(int start_reg,
     __ addi(a2, a2, char_size());
   }
   BranchOrBacktrack(on_no_match, ne, a3, Operand(a4));
-  __ Branch(&loop, lt, a0, Operand(a1));
+  __ Branch(&loop, Uless, a0, Operand(a1));
 
   // Move current character position to position after match.
   __ SubWord(current_input_offset(), a2, end_of_input_address());
@@ -887,12 +887,14 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
         ExternalReference::address_of_jslimit(masm_->isolate());
     __ li(a0, Operand(stack_limit));
     __ LoadWord(a0, MemOperand(a0));
-    __ SubWord(a0, sp, a0);
     Operand extra_space_for_variables(num_registers_ * kSystemPointerSize);
-    // Handle it if the stack pointer is already below the stack limit.
-    __ Branch(&stack_limit_hit, le, a0, Operand(zero_reg));
+    // Handle it if sp is already below the stack limit. Compare unsigned: with
+    // an interrupt pending the limit is the sentinel kInterruptLimit (-2), so
+    // (sp - limit) wraps positive and a signed check would skip the guard.
+    __ Branch(&stack_limit_hit, Uless_equal, sp, Operand(a0));
     // Check if there is room for the variable number of registers above
     // the stack limit.
+    __ SubWord(a0, sp, a0);
     __ Branch(&stack_ok, uge, a0, extra_space_for_variables);
     // Exit with OutOfMemory exception. There is not enough space on the stack
     // for our working registers.
@@ -929,8 +931,12 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
   // (effectively string position -1).
   __ LoadWord(a1, MemOperand(frame_pointer(), kStartIndexOffset));
   __ SubWord(a0, current_input_offset(), Operand(char_size()));
-  __ slli(t1, a1, (mode() == UC16) ? 1 : 0);
-  __ SubWord(a0, a0, t1);
+  if (mode() == UC16) {
+    __ slli(t1, a1, 1);
+    __ SubWord(a0, a0, t1);
+  } else {
+    __ SubWord(a0, a0, a1);
+  }
   // Store this value in a local variable, for use when clearing
   // position registers.
   __ StoreWord(a0, MemOperand(frame_pointer(), kStringStartMinusOneOffset));

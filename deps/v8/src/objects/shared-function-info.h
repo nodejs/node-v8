@@ -388,7 +388,7 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // Important: These constructors MUST not allocate.
   SharedFunctionInfo(const AllocationWitness& witness, int unique_id);
   SharedFunctionInfo(const AllocationWitness& witness,
-                     Tagged<SharedFunctionInfo> other,
+                     Tagged<SharedFunctionInfo> other, int unique_id,
                      IsolateForSandbox isolate);
 
   V8_EXPORT_PRIVATE static constexpr Tagged<Smi> const kNoSharedNameSentinel =
@@ -397,6 +397,11 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // [name]: Returns shared name if it exists or an empty string otherwise.
   inline Tagged<String> Name() const;
   inline void SetName(Tagged<String> name);
+
+  // For wrapped functions (created via ScriptCompiler::CompileFunction),
+  // returns the number of outer WITH_SCOPE context extensions in the outer
+  // ScopeInfo chain.
+  inline uint32_t context_extension_count() const;
 
   // Get the code object which represents the execution of this function.
   V8_EXPORT_PRIVATE Tagged<Code> GetCode(Isolate* isolate) const;
@@ -413,10 +418,14 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
                                    int function_literal_id,
                                    bool reset_preparsed_scope_data = true);
 
-  // Copy the data from another SharedFunctionInfo. Used for copying data into
-  // and out of a placeholder SharedFunctionInfo, for off-thread compilation
-  // which is not allowed to touch a main-thread-visible SharedFunctionInfo.
-  void CopyFrom(Tagged<SharedFunctionInfo> other, IsolateForSandbox isolate);
+  // Copy compiled data from another SharedFunctionInfo onto `this`, preserving
+  // `script_` and `unique_id_`. Immutable identity fields (`length_`,
+  // `formal_parameter_count_`, `function_token_offset_`, and
+  // `function_literal_id_`) must already match. Used when cloning for
+  // off-thread compilation or installing merged/compiled data onto an existing
+  // main-thread SharedFunctionInfo.
+  V8_EXPORT_PRIVATE void CopyFrom(Tagged<SharedFunctionInfo> other,
+                                  IsolateForSandbox isolate);
 
   // Layout description of the optimized code map.
   static const int kEntriesStart = 0;
@@ -463,7 +472,19 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // Get the outer scope info whether this function is compiled or not.
   inline bool HasOuterScopeInfo() const;
   inline Tagged<ScopeInfo> GetOuterScopeInfo() const;
-  inline Tagged<ScopeInfo> TryGetScopeInfoForMerge() const;
+  enum class MergeScopeInfoKind {
+    kOwn,
+    kOuter,
+    kEmpty,
+  };
+  // Concurrently-safe read of the own ScopeInfo (setting `*kind` to kOwn) or
+  // outer ScopeInfo (if uncompiled without own ScopeInfo, setting `*kind` to
+  // kOuter) for background merging. Re-reads and returns the newly installed
+  // own ScopeInfo if a concurrent compile overwrites raw outer scope info with
+  // FeedbackMetadata, and returns empty_scope_info (setting `*kind` to kEmpty)
+  // only if neither is present.
+  inline Tagged<ScopeInfo> TryGetScopeInfoForMerge(
+      MergeScopeInfoKind* kind) const;
   inline Tagged<ScopeInfo> TryGetOuterScopeInfo() const;
 
   // [feedback metadata] Metadata template for feedback vectors of instances of
@@ -655,7 +676,7 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
 
   // All DebugInfo accessors forward to the Debug object which stores DebugInfo
   // objects in a sidetable.
-  bool HasDebugInfo(Isolate* isolate) const;
+  V8_EXPORT_PRIVATE bool HasDebugInfo(Isolate* isolate) const;
   V8_EXPORT_PRIVATE Tagged<DebugInfo> GetDebugInfo(Isolate* isolate) const;
   V8_EXPORT_PRIVATE std::optional<Tagged<DebugInfo>> TryGetDebugInfo(
       Isolate* isolate) const;
@@ -789,7 +810,8 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
 
   // Disable (further) attempted optimization of all functions sharing this
   // shared function info.
-  void DisableOptimization(Isolate* isolate, BailoutReason reason);
+  V8_EXPORT_PRIVATE void DisableOptimization(Isolate* isolate,
+                                             BailoutReason reason);
 
   // This class constructor needs to call out to an instance fields
   // initializer. This flag is set when creating the
@@ -970,14 +992,14 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   static_assert(Flags::FunctionSyntaxKindBits::is_valid(
       FunctionSyntaxKind::kLastFunctionSyntaxKind));
 
-  // Sets the bytecode in {shared}'s DebugInfo as the bytecode to
+  // Sets the bytecode in {debug_info} as the bytecode to
   // be returned by following calls to GetActiveBytecodeArray. Stores a
   // reference to the original bytecode in the DebugInfo.
-  static void InstallDebugBytecode(DirectHandle<SharedFunctionInfo> shared,
+  static void InstallDebugBytecode(DirectHandle<DebugInfo> debug_info,
                                    Isolate* isolate);
   // Removes the debug bytecode and restores the original bytecode to be
   // returned by following calls to GetActiveBytecodeArray.
-  static void UninstallDebugBytecode(Tagged<SharedFunctionInfo> shared,
+  static void UninstallDebugBytecode(Tagged<DebugInfo> debug_info,
                                      Isolate* isolate);
 
 #ifdef DEBUG
@@ -1024,14 +1046,8 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   V8_TQ_CUSTOM_WEAK
   TrustedPointerMember<ExposedTrustedObject, kTrustedDataTrustedPointerRange>
       trusted_function_data_;
-  // Set the function data to the "illegal" builtin by default. Ideally we'd use
-  // some sort of "uninitialized" marker here, but it's cheaper to use a valid
-  // builtin and avoid having to do uninitialized checks elsewhere.
-  TaggedMember<Object> untrusted_function_data_{
-      Smi::FromEnum(Builtin::kIllegal)};
-  // Set the name to the no-name sentinel, this can be updated later.
-  TaggedMember<UnionOf<Smi, String, ScopeInfo>> name_or_scope_info_{
-      kNoSharedNameSentinel};
+  TaggedMember<Object> untrusted_function_data_;
+  TaggedMember<UnionOf<Smi, String, ScopeInfo>> name_or_scope_info_;
   TaggedMember<UnionOf<ScopeInfo, FeedbackMetadata, TheHole>>
       outer_scope_info_or_feedback_metadata_;
   TaggedMember<HeapObject> script_ V8_TQ_TYPE(Script | Undefined);

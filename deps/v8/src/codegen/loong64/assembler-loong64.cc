@@ -569,9 +569,7 @@ void Assembler::bind_to(Label* L, int pos) {
   bool is_internal = false;
   if (L->is_linked() && !trampoline_emitted_) {
     unbound_labels_count_--;
-    if (!is_internal_reference(L)) {
-      next_buffer_check_ += kTrampolineSlotsSize;
-    }
+    next_buffer_check_ += kTrampolineSlotsSize;
   }
 
   while (L->is_linked()) {
@@ -1099,7 +1097,7 @@ int32_t Assembler::branch_offset_helper(Label* L, OffsetSize bits) {
   }
 
   int32_t offset = target_pos - pc_offset();
-  DCHECK(is_intn(offset, bits + 2));
+  CHECK(is_intn(offset, bits + 2));
   DCHECK_EQ(offset & 3, 0);
 
   return offset;
@@ -5591,25 +5589,6 @@ void Assembler::vpermi_w(VRegister vd, VRegister vj, uint32_t ui8) {
   GenImm(VPERMI_W, ui8, vj, vd, 8);
 }
 
-void Assembler::AdjustBaseAndOffset(MemOperand* src) {
-  // is_int12 must be passed a signed value, hence the static cast below.
-  if ((!src->hasIndexReg() && is_int12(src->offset())) || src->hasIndexReg()) {
-    return;
-  }
-  UseScratchRegisterScope temps(this);
-  Register scratch = temps.Acquire();
-  if (is_uint12(static_cast<int32_t>(src->offset()))) {
-    ori(scratch, zero_reg, src->offset() & kImm12Mask);
-  } else {
-    lu12i_w(scratch, src->offset() >> 12 & 0xfffff);
-    if (src->offset() & kImm12Mask) {
-      ori(scratch, scratch, src->offset() & kImm12Mask);
-    }
-  }
-  src->index_ = scratch;
-  src->offset_ = 0;
-}
-
 void Assembler::RelocateRelativeReference(
     RelocInfo::Mode rmode, Address pc, intptr_t pc_delta,
     WritableJitAllocation* jit_allocation) {
@@ -5699,8 +5678,11 @@ void Assembler::dd(Label* label) {
   if (label->is_bound()) {
     data = reinterpret_cast<uint64_t>(buffer_start_ + label->pos());
   } else {
+    if (!label->is_linked() && !trampoline_emitted_) {
+      unbound_labels_count_++;
+      next_buffer_check_ -= kTrampolineSlotsSize;
+    }
     data = jump_address(label);
-    unbound_labels_count_++;
     internal_reference_positions_.insert(label->pos());
   }
   RecordRelocInfo(RelocInfo::INTERNAL_REFERENCE);

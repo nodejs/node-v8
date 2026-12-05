@@ -14,7 +14,6 @@
 #include "src/heap/new-spaces.h"
 #include "src/heap/visit-object.h"
 #include "src/objects/objects-inl.h"
-#include "src/objects/string-forwarding-table-inl.h"
 #include "src/objects/visitors-inl.h"
 
 namespace v8 {
@@ -41,7 +40,8 @@ void MarkingVerifierBase::VerifyMarkingOnPage(const NormalPage* page,
                                               Address start, Address end) {
   Address next_object_must_be_here_or_later = start;
 
-  for (auto [object, size] : LiveObjectRange(page)) {
+  for (auto [object, size] :
+       LiveObjectRange<ConcurrencyMode::kSynchronous>(page)) {
     Address current = object.address();
     if (current < start) continue;
     if (current >= end) break;
@@ -65,11 +65,6 @@ void MarkingVerifierBase::VerifyMarkingOnPage(const NormalPage* page,
 
 void MarkingVerifierBase::VerifyMarking(NewSpace* space) {
   if (!space) return;
-
-  if (v8_flags.minor_ms) {
-    VerifyMarking(PagedNewSpace::From(space)->paged_space());
-    return;
-  }
 
   for (NormalPage* page : *space) {
     VerifyMarkingOnPage(page, page->area_start(), page->area_end());
@@ -111,35 +106,17 @@ void ExternalStringTableCleanerVisitor::VisitRootPointers(
                                             heap_object)) {
       continue;
     }
-    if (IsExternalString(o)) {
-      heap_->FinalizeExternalString(Cast<String>(o));
-    } else {
-      // The original external string may have been internalized.
-      DCHECK(IsThinString(o));
-    }
-    // Set the entry to the_hole_value (as deleted).
+    // The original external string may have been internalized.
+    DCHECK(IsExternalString(o) || IsThinString(o));
+    // Set the entry to the_hole_value (as deleted). The resource is disposed by
+    // the ExternalStringResourceWrapper destructor.
     p.store(the_hole);
-  }
-}
-
-StringForwardingTableCleanerBase::StringForwardingTableCleanerBase(Heap* heap)
-    : isolate_(heap->isolate()),
-      marking_state_(heap->non_atomic_marking_state()),
-      marking_visitor_(heap->mark_compact_collector()->marking_visitor_.get()) {
-}
-
-void StringForwardingTableCleanerBase::DisposeExternalResource(
-    StringForwardingTable::Record* record) {
-  Address resource = record->ExternalResourceAddress();
-  if (resource != kNullAddress && disposed_resources_.count(resource) == 0) {
-    record->DisposeExternalResource();
-    disposed_resources_.insert(resource);
   }
 }
 
 bool IsCppHeapMarkingFinished(
     Heap* heap, MarkingWorklists::Local* local_marking_worklists) {
-  const auto* cpp_heap = CppHeap::From(heap->cpp_heap());
+  const auto* cpp_heap = heap->cpp_heap();
   return cpp_heap->IsMarkingDone() && local_marking_worklists->IsWrapperEmpty();
 }
 
@@ -187,13 +164,6 @@ void VerifyRememberedSetsAfterEvacuation(Heap* heap,
 
     // No support for trusted-to-shared-trusted typed slots.
     DCHECK_NULL((chunk->typed_slot_set<TRUSTED_TO_SHARED_TRUSTED>()));
-  }
-
-  if (v8_flags.sticky_mark_bits) {
-    OldGenerationMemoryChunkIterator::ForAll(heap, [](MutablePage* chunk) {
-      DCHECK(!chunk->ContainsSlots<OLD_TO_NEW>());
-      DCHECK(!chunk->ContainsSlots<OLD_TO_NEW_BACKGROUND>());
-    });
   }
 }
 #endif  // DEBUG

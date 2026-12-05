@@ -34,8 +34,8 @@ inline constexpr bool IsSafeInteger(double value) {
 
 class Range {
  public:
-  static const int64_t kInfMin = INT64_MIN;
-  static const int64_t kInfMax = INT64_MAX;
+  static constexpr int64_t kInfMin = INT64_MIN;
+  static constexpr int64_t kInfMax = INT64_MAX;
 
   constexpr Range(int64_t min, int64_t max) : min_(min), max_(max) {
     if (!is_empty()) {
@@ -47,13 +47,13 @@ class Range {
 
   explicit Range(int64_t value) : Range(value, value) {}
 
-  std::optional<int64_t> min() const {
-    if (min_ == kInfMin) return {};
+  constexpr std::optional<int64_t> min() const {
+    if (is_empty() || min_ == kInfMin) return {};
     return min_;
   }
 
-  std::optional<int64_t> max() const {
-    if (max_ == kInfMax) return {};
+  constexpr std::optional<int64_t> max() const {
+    if (is_empty() || max_ == kInfMax) return {};
     return max_;
   }
 
@@ -93,13 +93,25 @@ class Range {
 
   bool operator==(const Range& other) const = default;
 
-  bool operator<=(const Range& other) const { return max_ <= other.min_; }
+  constexpr bool operator<=(const Range& other) const {
+    if (is_empty() || other.is_empty()) return false;
+    return max_ <= other.min_;
+  }
 
-  bool operator<(const Range& other) const { return max_ < other.min_; }
+  constexpr bool operator<(const Range& other) const {
+    if (is_empty() || other.is_empty()) return false;
+    return max_ < other.min_;
+  }
 
-  bool operator>=(const Range& other) const { return min_ >= other.max_; }
+  constexpr bool operator>=(const Range& other) const {
+    if (is_empty() || other.is_empty()) return false;
+    return min_ >= other.max_;
+  }
 
-  bool operator>(const Range& other) const { return min_ > other.max_; }
+  constexpr bool operator>(const Range& other) const {
+    if (is_empty() || other.is_empty()) return false;
+    return min_ > other.max_;
+  }
 
   static Range Union(Range r1, Range r2) {
     if (r1.is_empty()) return r2;
@@ -187,6 +199,16 @@ class Range {
   // [a, b] - [c, d] = [a-c, b-d]
   static Range Sub(Range r1, Range r2) {
     return Range::Add(r1, Range::Negate(r2));
+  }
+
+  static Range Min(Range r1, Range r2) {
+    if (r1.is_empty() || r2.is_empty()) return Range::Empty();
+    return Range(std::min(r1.min_, r2.min_), std::min(r1.max_, r2.max_));
+  }
+
+  static Range Max(Range r1, Range r2) {
+    if (r1.is_empty() || r2.is_empty()) return Range::Empty();
+    return Range(std::max(r1.min_, r2.min_), std::max(r1.max_, r2.max_));
   }
 
   // [a, b] * [c, d] = [min(ac,ad,bc,bd), max(ac,ad,bc,bd)]
@@ -387,7 +409,7 @@ class Range {
       // [kInfMin, kMinSafeInteger].
       return Range::Empty();
     }
-    if (lhs.min_ >= rhs.max_) return lhs;
+    if (lhs.min_ >= rhs.max_) return Range::Empty();
     lhs.max_ = std::min(lhs.max_, rhs.max_ - 1);
     DCHECK_LE(lhs.min_, lhs.max_);
     return lhs;
@@ -398,7 +420,7 @@ class Range {
       return Range::Empty();
     }
     if (rhs.is_all()) return lhs;
-    if (lhs.min_ >= rhs.max_) return lhs;
+    if (lhs.min_ > rhs.max_) return Range::Empty();
     lhs.max_ = std::min(lhs.max_, rhs.max_);
     DCHECK_LE(lhs.min_, lhs.max_);
     return lhs;
@@ -414,7 +436,7 @@ class Range {
       // [kMaxSafeInteger, kInfMax].
       return Range::Empty();
     }
-    if (lhs.max_ <= rhs.min_) return lhs;
+    if (lhs.max_ <= rhs.min_) return Range::Empty();
     lhs.min_ = std::max(lhs.min_, rhs.min_ + 1);
     DCHECK_LE(lhs.min_, lhs.max_);
     return lhs;
@@ -425,7 +447,7 @@ class Range {
       return Range::Empty();
     }
     if (rhs.is_all()) return lhs;
-    if (lhs.max_ <= rhs.min_) return lhs;
+    if (lhs.max_ < rhs.min_) return Range::Empty();
     lhs.min_ = std::max(lhs.min_, rhs.min_);
     DCHECK_LE(lhs.min_, lhs.max_);
     return lhs;
@@ -467,6 +489,40 @@ class Range {
 WIDENING_STEPS(WIDENING_STEPS_ARE_ORDERED)
 #undef WIDENING_STEPS_ARE_ORDERED
 #undef WIDENING_STEPS
+
+// An empty range denotes an impossibility (no values), so it has no finite
+// min/max and compares false against every range (including itself).
+static_assert(!Range::Empty().min().has_value());
+static_assert(!Range::Empty().max().has_value());
+static_assert(!Range(5, 2).min().has_value());
+static_assert(!Range(5, 2).max().has_value());
+static_assert(!Range::All().min().has_value());
+static_assert(!Range::All().max().has_value());
+static_assert(Range(0, 10).min() == 0);
+static_assert(Range(0, 10).max() == 10);
+
+#define EMPTY_RANGE_COMPARES_FALSE(Empty, Other) \
+  static_assert(!((Empty) <= (Other)));          \
+  static_assert(!((Empty) < (Other)));           \
+  static_assert(!((Empty) >= (Other)));          \
+  static_assert(!((Empty) > (Other)));           \
+  static_assert(!((Other) <= (Empty)));          \
+  static_assert(!((Other) < (Empty)));           \
+  static_assert(!((Other) >= (Empty)));          \
+  static_assert(!((Other) > (Empty)));
+EMPTY_RANGE_COMPARES_FALSE(Range::Empty(), Range::Empty())
+EMPTY_RANGE_COMPARES_FALSE(Range::Empty(), Range::All())
+EMPTY_RANGE_COMPARES_FALSE(Range::Empty(), Range::Int32())
+EMPTY_RANGE_COMPARES_FALSE(Range::Empty(), Range(0, 10))
+EMPTY_RANGE_COMPARES_FALSE(Range(5, 2), Range(0, 10))
+#undef EMPTY_RANGE_COMPARES_FALSE
+
+static_assert(Range(0, 5) <= Range(5, 10));
+static_assert(!(Range(0, 5) < Range(5, 10)));
+static_assert(Range(0, 4) < Range(5, 10));
+static_assert(Range(5, 10) >= Range(0, 5));
+static_assert(!(Range(5, 10) > Range(0, 5)));
+static_assert(Range(5, 10) > Range(0, 4));
 
 }  // namespace v8::internal::maglev
 

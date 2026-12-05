@@ -7,6 +7,7 @@
 
 #include <type_traits>
 
+#include "absl/container/flat_hash_set.h"
 #include "src/compiler/heap-refs.h"
 #include "src/maglev/maglev-compilation-info.h"
 #include "src/maglev/maglev-cse.h"
@@ -32,6 +33,12 @@ namespace v8::internal::maglev {
 // for any Phi nodes that are used as inputs.
 class RecomputePhiUseHintsProcessor {
  public:
+  // Lowerings in MaglevGraphOptimizer buffer newly created nodes (often
+  // replacing and removing the original node). Visit them in program order so
+  // Phi use representation hints stay accurate (and loop-phi tracking matches
+  // before JumpLoop clears live_loop_phis_).
+  static constexpr bool kVisitInsertedNodes = true;
+
 #define TRACE_PHI_USE_HINTS(x)                                \
   do {                                                        \
     if (V8_UNLIKELY(v8_flags.trace_maglev_phi_untagging)) {   \
@@ -42,68 +49,7 @@ class RecomputePhiUseHintsProcessor {
   explicit RecomputePhiUseHintsProcessor(Zone* zone) : live_loop_phis_(zone) {}
 
   void PreProcessGraph(Graph* graph) {}
-  void PostProcessGraph(Graph* graph) {
-#ifdef DEBUG
-    // The recording below trusts the graph's top-frame sets to be exhaustive:
-    // a top frame referencing a Phi that isn't registered would be skipped,
-    // silently letting the Phi be truncated. Enforce the invariant that any
-    // unregistered top frame is Phi-free (e.g. the FunctionEntryStackCheck
-    // frame, which is never registered but has no Phis at function entry).
-    // TODO(victorgomes): Move this check to the Maglev verifier and make frame
-    // registration a global invariant (kept live across escape analysis and the
-    // classic-Maglev LICM frame rewrites), so it can run at every pipeline
-    // point instead of only here.
-    auto references_phi = [](const auto* deopt_info) {
-      bool found = false;
-      deopt_info->ForEachInput([&](ValueNode* input) {
-        if (input->Is<Phi>()) found = true;
-      });
-      return found;
-    };
-    for (BasicBlock* block : graph->blocks()) {
-      if (block->is_dead()) continue;
-      block->ForEachNodeAndControl([&](NodeBase* node) {
-        if (node->properties().has_eager_deopt_info()) {
-          const EagerDeoptInfo* info = node->eager_deopt_info();
-          DCHECK_IMPLIES(
-              !graph->eager_deopt_top_frames().contains(&info->top_frame()),
-              !references_phi(info));
-        }
-        if (node->properties().can_lazy_deopt()) {
-          const LazyDeoptInfo* info = node->lazy_deopt_info();
-          DCHECK_IMPLIES(
-              !graph->lazy_deopt_top_frames().contains(&info->top_frame()),
-              !references_phi(info));
-        }
-      });
-    }
-#endif  // DEBUG
-    // Record kNonTruncated for Phis referenced by deopt frames, walking the
-    // graph's deduplicated top-frame sets instead of every node's frame. This
-    // uses the non-const ForEachInput, which also unwraps the frames and moves
-    // their deopt uses onto the unwrapped nodes, which UnwrapDeoptFrames relies
-    // on. Relies on every live top frame being registered there (the loop
-    // peeler registers its cloned frames).
-    auto record_deopt_use = [](ValueNode* input) {
-      Phi* phi = input->TryCast<Phi>();
-      if (!phi) return;
-      phi->RecordUseReprHint(
-          UseRepresentationSet{UseRepresentation::kNonTruncated},
-          /*force_same_loop=*/false);
-      TRACE_PHI_USE_HINTS("updating deopt-frame use hints for "
-                          << PrintNodeLabel(phi)
-                          << ": use_reprs=" << phi->use_repr_hints());
-    };
-    for (DeoptFrame* top_frame : graph->eager_deopt_top_frames()) {
-      EagerDeoptInfo info(graph->zone(), top_frame, {});
-      info.ForEachInput(record_deopt_use);
-    }
-    for (auto [top_frame, result_location] : graph->lazy_deopt_top_frames()) {
-      LazyDeoptInfo info(graph->zone(), top_frame, result_location.first,
-                         result_location.second, {});
-      info.ForEachInput(record_deopt_use);
-    }
-  }
+  void PostProcessGraph(Graph* graph) {}
   BlockProcessResult PostProcessBasicBlock(BasicBlock* block) {
     return BlockProcessResult::kContinue;
   }
@@ -129,23 +75,25 @@ class RecomputePhiUseHintsProcessor {
   ProcessResult Process(JumpLoop* node, const ProcessingState& state) {
     BasicBlock* loop_header = node->target();
     DCHECK(loop_header->is_loop());
-    if (!loop_header->has_phi()) return ProcessResult::kContinue;
-    Phi::List& phis = *loop_header->phis();
-    for (auto it = phis.begin(); it != phis.end(); ++it) {
-      for (Input input : it->inputs()) {
-        if (!input.node()) continue;
-        if (Phi* input_phi = input.node()->TryCast<Phi>()) {
-          input_phi->RecordUseReprHint((*it)->use_repr_hints());
-          TRACE_PHI_USE_HINTS("updating use hints for "
-                              << PrintNodeLabel(input_phi)
-                              << ": use_reprs=" << input_phi->use_repr_hints()
-                              << " and same_loop_use_reprs="
-                              << input_phi->same_loop_use_repr_hints());
+    if (loop_header->has_phi()) {
+      Phi::List& phis = *loop_header->phis();
+      for (auto it = phis.begin(); it != phis.end(); ++it) {
+        for (Input input : it->inputs()) {
+          if (!input.node()) continue;
+          if (Phi* input_phi = input.node()->TryCast<Phi>()) {
+            input_phi->RecordUseReprHint((*it)->use_repr_hints());
+            TRACE_PHI_USE_HINTS("updating use hints for "
+                                << PrintNodeLabel(input_phi)
+                                << ": use_reprs=" << input_phi->use_repr_hints()
+                                << " and same_loop_use_reprs="
+                                << input_phi->same_loop_use_repr_hints());
+          }
         }
+        DCHECK(live_loop_phis_.contains(*it));
+        live_loop_phis_.erase(*it);
       }
-      DCHECK(live_loop_phis_.contains(*it));
-      live_loop_phis_.erase(*it);
     }
+    RecordDeoptUses(node);
     return ProcessResult::kContinue;
   }
 
@@ -154,6 +102,7 @@ class RecomputePhiUseHintsProcessor {
   }
 
   ProcessResult Process(CheckSmi* node, const ProcessingState& state) {
+    RecordDeoptUses(node);
     return ProcessResult::kContinue;
   }
 
@@ -171,19 +120,17 @@ class RecomputePhiUseHintsProcessor {
     }
     for (Input input : node->inputs()) {
       if (!input.node()) continue;
-      if (Phi* phi = input.node()->TryCast<Phi>()) {
+      // Follow aliases (Identity chains and single-input Phis) left by in-place
+      // overwrites (e.g. forwarded optimizer-inserted nodes that bypassed
+      // MaglevGraphOptimizer's UnwrapInputs, or CheckedSmiSizedInt32
+      // overwritten by BoundsCheckEliminationProcessor).
+      if (Phi* phi = input.node()->UnwrapAliases()->TryCast<Phi>()) {
         UseRepresentation use_repr = UseRepresentation::kTagged;
-        if (node->is_conversion()) {
+        if (node->Is<ReturnedValue>()) {
+          use_repr = UseRepresentationFromValue(phi->value_representation());
+        } else if (node->is_conversion()) {
           use_repr = UseRepresentationFromValue(
               node->Cast<ValueNode>()->value_representation());
-        } else if (node->Is<ReturnedValue>()) {
-          ValueNode* unwrapped = node->input_node(0);
-          while (unwrapped->Is<ReturnedValue>()) {
-            unwrapped = unwrapped->input_node(0);
-          }
-          DCHECK(!unwrapped->is_conversion());
-          use_repr =
-              UseRepresentationFromValue(unwrapped->value_representation());
         } else if (IsTruncatingToInt32(node->opcode())) {
           use_repr = UseRepresentation::kTruncatedInt32;
         } else if (node->Is<NumberToString>()) {
@@ -207,12 +154,42 @@ class RecomputePhiUseHintsProcessor {
             << " after visiting input " << PrintNode(node));
       }
     }
-    // Deopt-frame uses are recorded in PostProcessGraph.
+    RecordDeoptUses(node);
     return ProcessResult::kContinue;
   }
 
  private:
+  void RecordDeoptInputHint(ValueNode* input) {
+    Phi* phi = input->TryCast<Phi>();
+    if (!phi) return;
+    phi->RecordUseReprHint(
+        UseRepresentationSet{UseRepresentation::kNonTruncated},
+        /*force_same_loop=*/false);
+    TRACE_PHI_USE_HINTS("updating deopt-frame use hints for "
+                        << PrintNodeLabel(phi)
+                        << ": use_reprs=" << phi->use_repr_hints());
+  }
+
+  void RecordDeoptUses(NodeBase* node) {
+    if (node->properties().has_eager_deopt_info()) {
+      EagerDeoptInfo* deopt_info = node->eager_deopt_info();
+      if (&deopt_info->top_frame() != last_eager_top_frame_) {
+        last_eager_top_frame_ = &deopt_info->top_frame();
+        DeoptInfoVisitor<EagerDeoptInfo>::VisitDeduplicated(
+            deopt_info, visited_deopt_frames_,
+            [&](ValueNode* input) { RecordDeoptInputHint(input); });
+      }
+    }
+    if (node->properties().can_lazy_deopt()) {
+      DeoptInfoVisitor<LazyDeoptInfo>::VisitDeduplicated(
+          node->lazy_deopt_info(), visited_deopt_frames_,
+          [&](ValueNode* input) { RecordDeoptInputHint(input); });
+    }
+  }
+
   ZoneAbslFlatHashSet<Phi*> live_loop_phis_;
+  absl::flat_hash_set<const DeoptFrame*> visited_deopt_frames_;
+  DeoptFrame* last_eager_top_frame_ = nullptr;
 
   constexpr UseRepresentation UseRepresentationFromValue(
       ValueRepresentation repr) {
@@ -233,163 +210,38 @@ class RecomputePhiUseHintsProcessor {
 #undef TRACE_PHI_USE_HINTS
 };
 
-// Optimizations involving loops which cannot be done at graph building time.
-// Currently mainly loop invariant code motion.
-class LoopOptimizationProcessor {
- public:
-  explicit LoopOptimizationProcessor(MaglevCompilationInfo* info)
-      : zone(info->zone()) {
-    was_deoptimized =
-        info->toplevel_compilation_unit()->feedback().was_once_deoptimized();
-  }
-
-  void PreProcessGraph(Graph* graph) {}
-  void PostPhiProcessing() {}
-
-  BlockProcessResult PostProcessBasicBlock(BasicBlock* block) {
-    return BlockProcessResult::kContinue;
-  }
-  BlockProcessResult PreProcessBasicBlock(BasicBlock* block) {
-    current_block = block;
-    if (current_block->is_loop()) {
-      loop_effects = current_block->state()->AsLoopHeader()->loop_effects();
-      if (loop_effects) return BlockProcessResult::kContinue;
-    } else {
-      // TODO(olivf): Some dominance analysis would allow us to keep loop
-      // effects longer than just the first block of the loop.
-      loop_effects = nullptr;
-    }
-    return BlockProcessResult::kSkip;
-  }
-
-  bool IsLoopPhi(Node* input) {
-    DCHECK(current_block->is_loop());
-    if (auto phi = input->TryCast<Phi>()) {
-      if (phi->is_loop_phi() && phi->merge_state() == current_block->state()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool CanHoist(Node* candidate) {
-    DCHECK_EQ(candidate->input_count(), 1);
-    DCHECK(current_block->is_loop());
-    ValueNode* input = candidate->input(0).node();
-    DCHECK(!IsLoopPhi(input));
-    // For hoisting an instruction we need:
-    // * Inputs live before the loop (i.e., not defined inside the loop).
-    // * No hoisting over checks (done eagerly by clearing loop_effects).
-    // A resumable loop is also entered through resume edges that bypass its
-    // header, so it might not have a forward edge to hoist into at all.
-    if (current_block->state()->is_resumable_loop()) return false;
-    DCHECK_EQ(current_block->predecessor_count(), 2);
-    BasicBlock* loop_entry = current_block->forward_predecessor();
-    if (loop_entry->successors().size() != 1) {
-      return false;
-    }
-    if (IsConstantNode(input->opcode())) return true;
-    return input->owner() != current_block;
-  }
-
-  ProcessResult Process(LoadContextSlotNoCells* ltf,
-                        const ProcessingState& state) {
-    DCHECK(loop_effects);
-    ValueNode* object = ltf->ValueInput().node();
-    if (IsLoopPhi(object)) {
-      return ProcessResult::kContinue;
-    }
-    auto key = std::tuple{object, ltf->offset()};
-    if (!loop_effects->may_have_aliasing_contexts &&
-        !loop_effects->unstable_aspects_cleared &&
-        !loop_effects->context_slot_written.count(key) && CanHoist(ltf)) {
-      return ProcessResult::kHoist;
-    }
-    return ProcessResult::kContinue;
-  }
-
-  ProcessResult Process(LoadTaggedField* ltf, const ProcessingState& state) {
-    if (ltf->property_key().type() != PropertyKey::kName) {
-      return ProcessResult::kContinue;
-    }
-    return ProcessNamedLoad(ltf, ltf->ValueInput().node(), ltf->property_key());
-  }
-
-  ProcessResult Process(StringLength* len, const ProcessingState& state) {
-    return ProcessNamedLoad(len, len->StringInput().node(),
-                            PropertyKey::StringLength());
-  }
-
-  ProcessResult Process(LoadTypedArrayLength* len,
-                        const ProcessingState& state) {
-    return ProcessNamedLoad(len, len->ValueInput().node(),
-                            PropertyKey::TypedArrayLength());
-  }
-
-  ProcessResult ProcessNamedLoad(Node* load, ValueNode* object,
-                                 PropertyKey name) {
-    DCHECK(!load->properties().can_deopt());
-    if (!loop_effects) return ProcessResult::kContinue;
-    if (IsLoopPhi(object)) {
-      return ProcessResult::kContinue;
-    }
-    if (!loop_effects->unstable_aspects_cleared &&
-        !loop_effects->keys_cleared.count(name) &&
-        !loop_effects->objects_written.count(object) && CanHoist(load)) {
-      return ProcessResult::kHoist;
-    }
-    return ProcessResult::kContinue;
-  }
-
-  ProcessResult Process(CheckMaps* maps, const ProcessingState& state) {
-    DCHECK(loop_effects);
-    // Hoisting a check out of a loop can cause it to trigger more than actually
-    // needed (i.e., if the loop is executed 0 times). This could lead to
-    // deoptimization loops as there is no feedback to learn here. Thus, we
-    // abort this optimization if the function deoptimized previously. Also, if
-    // hoisting of this check fails we need to abort (and not continue) to
-    // ensure we are not hoisting other instructions over it.
-    if (was_deoptimized) return ProcessResult::kSkipBlock;
-    ValueNode* object = maps->ReceiverInput().node();
-    if (IsLoopPhi(object)) {
-      return ProcessResult::kSkipBlock;
-    }
-    if (!loop_effects->unstable_aspects_cleared &&
-        !loop_effects->elements_kind_transitioned && CanHoist(maps)) {
-      if (auto j = current_block->predecessor_at(0)
-                       ->control_node()
-                       ->TryCast<CheckpointedJump>()) {
-        maps->SetEagerDeoptInfo(
-            zone, zone->New<DeoptFrame>(j->eager_deopt_info()->top_frame()),
-            maps->eager_deopt_info()->feedback_to_update());
-        return ProcessResult::kHoist;
-      }
-    }
-    return ProcessResult::kSkipBlock;
-  }
-
-  template <typename NodeT>
-  ProcessResult Process(NodeT* node, const ProcessingState& state) {
-    // Ensure we are not hoisting over checks.
-    if (node->properties().can_eager_deopt()) {
-      loop_effects = nullptr;
-      return ProcessResult::kSkipBlock;
-    }
-    return ProcessResult::kContinue;
-  }
-
-  void PostProcessGraph(Graph* graph) {}
-
-  Zone* zone;
-  BasicBlock* current_block;
-  const LoopEffects* loop_effects;
-  bool was_deoptimized;
-};
-
 template <typename NodeT>
 constexpr bool CanBeStoreToNonEscapedObject() {
   return CanBeStoreToNonEscapedObject(NodeBase::opcode_of<NodeT>);
 }
+
+// Deopt checkpoints (CheckpointedJump, JumpLoop) only exist so that phi
+// untagging can attach their frame to the conversions it inserts. Once phi
+// untagging ran, drop them before subsequent post-hoc passes.
+class DeoptCheckpointRemovalProcessor {
+ public:
+  void PreProcessGraph(Graph* graph) {}
+  void PostProcessGraph(Graph* graph) {}
+  BlockProcessResult PreProcessBasicBlock(BasicBlock* block) {
+    return BlockProcessResult::kContinue;
+  }
+  BlockProcessResult PostProcessBasicBlock(BasicBlock* block) {
+    return BlockProcessResult::kContinue;
+  }
+  void PostPhiProcessing() {}
+
+  ProcessResult Process(CheckpointedJump* node, const ProcessingState& state) {
+    node->OverwriteWith<Jump>();
+    return ProcessResult::kRevisit;
+  }
+  ProcessResult Process(JumpLoop* node, const ProcessingState& state) {
+    node->DropDeoptCheckpoint();
+    return ProcessResult::kContinue;
+  }
+  ProcessResult Process(NodeBase* node, const ProcessingState& state) {
+    return ProcessResult::kContinue;
+  }
+};
 
 class AnyUseMarkingProcessor {
  public:
@@ -594,6 +446,9 @@ class DeadNodeSweepingProcessor {
 
   template <typename NodeT>
   ProcessResult Process(NodeT* node, const ProcessingState& state) {
+    if constexpr (NodeT::kProperties.is_deopt_checkpoint()) {
+      DCHECK(!node->properties().is_deopt_checkpoint());
+    }
     if constexpr (CanBeStoreToNonEscapedObject<NodeT>()) {
       if (V8_UNLIKELY(v8_flags.trace_maglev_escape_analysis) &&
           IsSweepableDeadNode(node)) {
@@ -739,7 +594,7 @@ class CommonSubexpressionEliminationProcessor {
     std::array<ValueNode*, NodeT::kInputCount> inputs;
     int i = 0;
     for (ValueNode*& input : inputs) {
-      input = node->input_node(i++)->UnwrapIdentities();
+      input = node->input_node(i++)->UnwrapAliases();
     }
     cse::CanonicalizeCommutative<NodeT>(inputs);
     uint32_t hash = cse::HashNode(node, inputs);
@@ -965,17 +820,17 @@ class BoundsCheckEliminationProcessor {
   void RecordIfSmiSafeIndex(CheckInt32Condition* node) {
     if (node->condition() != AssertCondition::kUnsignedLessThan) return;
     if (!IsSmiBoundedLength(node->input_node(1))) return;
-    current_block_smi_safe_.insert(node->input_node(0)->UnwrapIdentities());
+    current_block_smi_safe_.insert(node->input_node(0)->UnwrapAliases());
   }
 
   bool IsKnownSmiSafe(ValueNode* node) {
-    return current_block_smi_safe_.contains(node->UnwrapIdentities());
+    return current_block_smi_safe_.contains(node->UnwrapAliases());
   }
 
   bool IsSmiBoundedLength(ValueNode* length) {
-    length = length->UnwrapIdentities();
+    length = length->UnwrapAliases();
     while (length->Is<CheckedSmiUntag>() || length->Is<UnsafeSmiUntag>()) {
-      length = length->input_node(0)->UnwrapIdentities();
+      length = length->input_node(0)->UnwrapAliases();
     }
     if (auto* load = length->TryCast<LoadTaggedField>()) {
       return load->is_array_length() == IsArrayLength::kYes &&

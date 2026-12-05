@@ -148,14 +148,7 @@ class V8_EXPORT_PRIVATE PagedSpaceBase
   // capacity and the size when it is encountered.  As free spaces are
   // discovered during the sweeping they are subtracted from the size and added
   // to the available and wasted totals. The free list is cleared as well.
-  void ClearAllocatorState() {
-    accounting_stats_.ClearSize();
-    if (v8_flags.black_allocated_pages) {
-      free_list_->ResetForNonBlackAllocatedPages();
-    } else {
-      free_list_->Reset();
-    }
-  }
+  inline void ClearAllocatorState();
 
   // Available bytes without growing.  These are the bytes on the free list.
   // The bytes in the linear allocation area are not included in this total
@@ -201,12 +194,12 @@ class V8_EXPORT_PRIVATE PagedSpaceBase
 
   NormalPage* InitializePage(MutablePage* chunk) override;
 
-  virtual void RemovePageFromSpace(NormalPage* page);
+  void RemovePageFromSpace(NormalPage* page);
 
   // Adds the page to this space and returns the number of bytes added to the
   // free list of the space.
-  virtual size_t AddPage(NormalPage* page);
-  virtual void RemovePage(NormalPage* page);
+  size_t AddPage(NormalPage* page);
+  void RemovePage(NormalPage* page);
   // Remove a page if it has at least |size_in_bytes| bytes available that can
   // be used for allocation.
   NormalPage* RemovePageSafe(int size_in_bytes);
@@ -290,7 +283,6 @@ class V8_EXPORT_PRIVATE PagedSpaceBase
   bool TryExpand(LocalHeap* local_heap, AllocationOrigin origin);
 
   void RefineAllocatedBytesAfterSweeping(NormalPage* page);
-  virtual void AdjustDifferenceInAllocatedBytes(size_t diff) {}
 
  protected:
   // PagedSpaces that should be included in snapshots have different, i.e.,
@@ -310,8 +302,6 @@ class V8_EXPORT_PRIVATE PagedSpaceBase
     return committed_physical_memory_.load(std::memory_order_relaxed);
   }
 
-  void RemovePageFromSpaceImpl(NormalPage* page);
-
   void AddPageImpl(NormalPage* page);
 
   Executability executable_;
@@ -328,9 +318,6 @@ class V8_EXPORT_PRIVATE PagedSpaceBase
 
   std::atomic<size_t> committed_physical_memory_{0};
 
-  // Used for tracking bytes allocated since last gc in new space.
-  size_t size_at_last_gc_ = 0;
-
  private:
   template <bool during_sweep>
   V8_INLINE size_t FreeInternal(Address start, size_t size_in_bytes);
@@ -346,16 +333,11 @@ class V8_EXPORT_PRIVATE PagedSpaceBase
     std::optional<base::MutexGuard> guard_;
   };
 
-  bool SupportsConcurrentAllocation() const {
-    return !is_compaction_space() && (identity() != NEW_SPACE);
-  }
+  bool SupportsConcurrentAllocation() const { return !is_compaction_space(); }
 
   friend class IncrementalMarking;
   friend class MarkCompactCollector;
   friend class PagedSpaceAllocatorPolicy;
-
-  // Used in cctest.
-  friend class heap::HeapTester;
 };
 
 class V8_EXPORT_PRIVATE PagedSpace : public PagedSpaceBase {
@@ -441,7 +423,7 @@ class CompactionSpaceCollection : public Malloced {
 // -----------------------------------------------------------------------------
 // Old generation regular object space.
 
-class V8_EXPORT_PRIVATE OldSpace : public PagedSpace {
+class V8_EXPORT_PRIVATE OldSpace final : public PagedSpace {
  public:
   // Creates an old space object. The constructor does not allocate pages
   // from OS.
@@ -453,50 +435,6 @@ class V8_EXPORT_PRIVATE OldSpace : public PagedSpace {
 
   void RelinkQuarantinedPageFreeList(NormalPage* page,
                                      size_t filler_size_on_page);
-};
-
-// -----------------------------------------------------------------------------
-// StickySpace is a paged space that contain mixed young and old objects. Note
-// that its identity type is OLD_SPACE.
-
-class V8_EXPORT_PRIVATE StickySpace final : public OldSpace {
- public:
-  using OldSpace::OldSpace;
-
-  static StickySpace* From(OldSpace* space) {
-    DCHECK(v8_flags.sticky_mark_bits);
-    return static_cast<StickySpace*>(space);
-  }
-
-  size_t young_objects_size() const {
-    DCHECK_GE(Size(), allocated_old_size_);
-    return Size() - allocated_old_size_;
-  }
-
-  size_t old_objects_size() const {
-    DCHECK_GE(Size(), allocated_old_size_);
-    return allocated_old_size_;
-  }
-
-  void set_old_objects_size(size_t allocated_old_size) {
-    allocated_old_size_ = allocated_old_size;
-  }
-
-  void NotifyBlackAreaCreated(size_t size) override {
-    DCHECK_LE(size, Capacity());
-    allocated_old_size_ += size;
-  }
-
-  void NotifyBlackAreaDestroyed(size_t size) override {
-    DCHECK_LE(size, Capacity());
-    allocated_old_size_ -= size;
-  }
-
- private:
-  void AdjustDifferenceInAllocatedBytes(size_t) override;
-
-  // TODO(333906585): Consider tracking the young bytes instead.
-  size_t allocated_old_size_ = 0;
 };
 
 // -----------------------------------------------------------------------------

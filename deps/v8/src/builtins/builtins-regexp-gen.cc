@@ -516,6 +516,7 @@ void RegExpBuiltinsAssembler::GetStringPointers(
     TNode<IntPtrT> last_index, TNode<IntPtrT> string_length,
     String::Encoding encoding, TVariable<RawPtrT>* var_string_start,
     TVariable<RawPtrT>* var_string_end) {
+  Comment("RegExpBuiltinsAssembler::GetStringPointers");
   DCHECK_EQ(var_string_start->rep(), MachineType::PointerRepresentation());
   DCHECK_EQ(var_string_end->rep(), MachineType::PointerRepresentation());
 
@@ -805,33 +806,22 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
   // TODO(jgruber): Consider changing ToDirectStringAssembler behavior here
   // since this aspect is surprising. The result of `ToDirect` could always
   // equal the input in length and contents. SlicedString unpacking could
-  // happen in `TryToSequential`.
+  // happen in `ToSequential`.
   to_direct.ToDirect();
 
   // Dispatch on the type of the RegExp.
   // Since the type tag is in trusted space, it is safe to interpret
   // RegExpData as IrRegExpData/AtomRegExpData in the respective branches
   // without checks.
-  {
-    Label next(this), unreachable(this, Label::kDeferred);
-    TNode<Int32T> tag =
-        SmiToInt32(LoadObjectField<Smi>(data, offsetof(RegExpData, type_tag_)));
+  TNode<Smi> tag = LoadObjectField<Smi>(data, offsetof(RegExpData, type_tag_));
+  GotoIf(SmiEqual(tag, SmiConstant(RegExpData::Type::ATOM)), &atom);
+  CSA_DCHECK(
+      this,
+      Word32Or(SmiEqual(tag, SmiConstant(RegExpData::Type::IRREGEXP)),
+               SmiEqual(tag, SmiConstant(RegExpData::Type::EXPERIMENTAL))));
 
-    int32_t values[] = {
-        static_cast<uint8_t>(RegExpData::Type::IRREGEXP),
-        static_cast<uint8_t>(RegExpData::Type::ATOM),
-        static_cast<uint8_t>(RegExpData::Type::EXPERIMENTAL),
-    };
-    Label* labels[] = {&next, &atom, &next};
-
-    static_assert(arraysize(values) == arraysize(labels));
-    Switch(tag, &unreachable, values, labels, arraysize(values));
-
-    BIND(&unreachable);
-    Unreachable();
-
-    BIND(&next);
-  }
+  // Taken once, since for an uncached external string this calls into C++.
+  const TNode<RawPtrT> direct_string_data = to_direct.PointerToData();
 
   // Throw out attempts that cannot match without entering the engine, using
   // two filters built during compilation: (chars & mask) == value over the
@@ -853,7 +843,6 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
 
     TNode<IntPtrT> actual_index = IntPtrAdd(int_last_index, to_direct.offset());
     TNode<IntPtrT> remaining = IntPtrSub(int_string_length, int_last_index);
-    TNode<RawPtrT> string_data = to_direct.PointerToData(&proceed);
 
     // Mask first.
     {
@@ -869,7 +858,8 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
       TNode<Uint32T> expected = LoadObjectField<Uint32T>(
           data, offsetof(RegExpData, quick_check_value_));
 
-      TNode<Uint32T> loaded_word = Load<Uint32T>(string_data, actual_index);
+      TNode<Uint32T> loaded_word =
+          Load<Uint32T>(direct_string_data, actual_index);
 
       TNode<Word32T> masked_chars = Word32And(loaded_word, mask);
       Branch(Word32Equal(masked_chars, expected), &try_bitset, &out);
@@ -882,7 +872,7 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
     {
       GotoIf(IntPtrEqual(remaining, IntPtrConstant(0)), &proceed);
 
-      TNode<Uint32T> c = Load<Uint8T>(string_data, actual_index);
+      TNode<Uint32T> c = Load<Uint8T>(direct_string_data, actual_index);
 
       // RegExpData::QuickCheckBitsetBit open-coded, since CSA cannot call it:
       // 'a' (97) is word 3, bit 1, so load at byte offset 12 and test 1 << 1.
@@ -933,8 +923,6 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
   TVARIABLE(Object, var_bytecode);
 
   {
-    TNode<RawPtrT> direct_string_data = to_direct.PointerToData(&runtime);
-
     Label next(this), if_isonebyte(this), if_istwobyte(this, Label::kDeferred);
     Branch(to_direct.IsOneByte(), &if_isonebyte, &if_istwobyte);
 
@@ -979,6 +967,7 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
   Label if_exception(this, Label::kDeferred);
 
   {
+    Comment("Call irregexp code");
     IncrementCounter(isolate()->counters()->regexp_entry_native(), 1);
 
     // Set up args for the final call into generated Irregexp code.
@@ -1132,6 +1121,7 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
 
   BIND(&atom);
   {
+    CSA_DCHECK(this, HasInstanceType(data, ATOM_REG_EXP_DATA_TYPE));
     var_result = RegExpExecAtom(
         context, TrustedCast<AtomRegExpData>(data, "type checked above"),
         string, CAST(last_index), result_offsets_vector,
@@ -1855,12 +1845,12 @@ TNode<JSAny> RegExpMatchAllAssembler::CreateRegExpStringIterator(
   // 7. Set iterator.[[Global]] to global.
   // 8. Set iterator.[[Unicode]] to fullUnicode.
   // 9. Set iterator.[[Done]] to false.
-  TNode<Int32T> global_flag =
-      Word32Shl(ReinterpretCast<Int32T>(global),
-                Int32Constant(JSRegExpStringIterator::GlobalBit::kShift));
-  TNode<Int32T> unicode_flag =
-      Word32Shl(ReinterpretCast<Int32T>(full_unicode),
-                Int32Constant(JSRegExpStringIterator::UnicodeBit::kShift));
+  TNode<Int32T> global_flag = Word32Shl(
+      ReinterpretCast<Int32T>(global),
+      Int32Constant(JSRegExpStringIterator::Flags::GlobalBit::kShift));
+  TNode<Int32T> unicode_flag = Word32Shl(
+      ReinterpretCast<Int32T>(full_unicode),
+      Int32Constant(JSRegExpStringIterator::Flags::UnicodeBit::kShift));
   TNode<Int32T> iterator_flags = Word32Or(global_flag, unicode_flag);
   StoreObjectFieldNoWriteBarrier(iterator,
                                  offsetof(JSRegExpStringIterator, flags_),

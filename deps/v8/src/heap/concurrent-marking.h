@@ -17,7 +17,6 @@
 #include "src/heap/memory-measurement.h"
 #include "src/heap/slot-set.h"
 #include "src/heap/spaces.h"
-#include "src/heap/young-generation-marking-visitor.h"
 #include "src/init/v8.h"
 #include "src/tasks/cancelable-task.h"
 #include "src/utils/allocation.h"
@@ -40,8 +39,7 @@ class V8_EXPORT_PRIVATE ConcurrentMarking {
   // Schedules asynchronous job to perform concurrent marking at |priority|.
   // Objects in the heap should not be moved while these are active (can be
   // stopped safely via Stop() or PauseScope).
-  void TryScheduleJob(GarbageCollector garbage_collector,
-                      TaskPriority priority = TaskPriority::kUserVisible);
+  void TryScheduleJob(TaskPriority priority = TaskPriority::kUserVisible);
 
   // Waits for scheduled job to complete.
   void Join();
@@ -57,14 +55,11 @@ class V8_EXPORT_PRIVATE ConcurrentMarking {
   // not already running, otherwise adjusts the number of workers running job
   // and the priority if different from the default kUserVisible.
   void RescheduleJobIfNeeded(
-      GarbageCollector garbage_collector,
       TaskPriority priority = TaskPriority::kUserVisible);
   // Flushes native context sizes to the given table of the main thread.
   void FlushNativeContexts(NativeContextStats* main_stats);
   // Flushes memory chunk data.
   void FlushMemoryChunkData();
-  // Flushes pretenuring feedback.
-  void FlushPretenuringFeedback();
 
   // Checks if all threads are stopped.
   bool IsStopped();
@@ -78,46 +73,25 @@ class V8_EXPORT_PRIVATE ConcurrentMarking {
     return another_ephemeron_iteration_.load();
   }
 
-  GarbageCollector garbage_collector() const {
-    DCHECK(garbage_collector_.has_value());
-    return garbage_collector_.value();
-  }
-
   bool IsWorkLeft() const;
-
-  size_t FetchAndResetConcurrencyEstimate() {
-    const size_t estimate =
-        estimate_concurrency_.exchange(0, std::memory_order_relaxed);
-    return estimate ? estimate : 1;
-  }
 
  private:
   struct TaskState;
-  class JobTaskMinor;
-  class JobTaskMajor;
-  class MinorMarkingState;
+  class JobTask;
 
-  void RunMinor(JobDelegate* delegate);
-  template <YoungGenerationMarkingVisitationMode marking_mode>
-  size_t RunMinorImpl(JobDelegate* delegate, TaskState* task_state);
-  void RunMajor(JobDelegate* delegate,
-                base::EnumSet<CodeFlushMode> code_flush_mode,
-                unsigned mark_compact_epoch, bool should_keep_ages_unchanged);
-  size_t GetMajorMaxConcurrency(size_t worker_count);
-  size_t GetMinorMaxConcurrency(size_t worker_count);
+  void Run(JobDelegate* delegate, base::EnumSet<CodeFlushMode> code_flush_mode,
+           unsigned mark_compact_epoch, bool should_keep_ages_unchanged);
+  size_t GetMaxConcurrency(size_t worker_count);
   void Resume();
 
   std::unique_ptr<JobHandle> job_handle_;
   Heap* const heap_;
-  std::optional<GarbageCollector> garbage_collector_;
   MarkingWorklists* marking_worklists_;
   WeakObjects* const weak_objects_;
   std::vector<std::unique_ptr<TaskState>> task_state_;
   std::atomic<size_t> total_marked_bytes_{0};
   std::atomic<bool> another_ephemeron_iteration_{false};
   std::optional<uint64_t> current_job_trace_id_;
-  std::unique_ptr<MinorMarkingState> minor_marking_state_;
-  std::atomic<size_t> estimate_concurrency_{0};
 
   friend class Heap;
 };

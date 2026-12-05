@@ -12,6 +12,7 @@
 #include "src/base/platform/platform.h"
 #include "src/execution/isolate.h"
 #include "src/heap/heap-inl.h"
+#include "src/tracing/trace-event.h"
 
 namespace v8 {
 namespace internal {
@@ -106,8 +107,7 @@ constexpr int GCTracer::Scope::IncrementalOffset(ScopeId id) {
 
 constexpr bool GCTracer::Event::IsYoungGenerationEvent(Type type) {
   DCHECK_NE(Type::START, type);
-  return type == Type::SCAVENGER || type == Type::MINOR_MARK_SWEEPER ||
-         type == Type::INCREMENTAL_MINOR_MARK_SWEEPER;
+  return type == Type::SCAVENGER;
 }
 
 CollectionEpoch GCTracer::CurrentEpoch() const { return epoch_; }

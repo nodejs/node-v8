@@ -214,12 +214,11 @@ void Code::clear_source_position_table_and_bytecode_offset_table() {
 
 ACCESSORS(Code, wrapper, Tagged<CodeWrapper>, kWrapperOffset)
 
-Tagged<TrustedByteArray> Code::SourcePositionTable(
-    Isolate* isolate, Tagged<SharedFunctionInfo> sfi) const {
+Tagged<TrustedByteArray> Code::SourcePositionTable(Isolate* isolate) const {
   DisallowGarbageCollection no_gc;
 
   if (kind() == CodeKind::BASELINE) {
-    return sfi->GetBytecodeArray(isolate)->SourcePositionTable();
+    return GetBaselineBytecodeArray()->SourcePositionTable();
   }
 
   if (!has_source_position_table()) {
@@ -406,8 +405,7 @@ uintptr_t Code::GetBaselinePCForNextExecutedBytecode(
     int bytecode_offset, Tagged<BytecodeArray> bytecodes) {
   DisallowGarbageCollection no_gc;
   CHECK_EQ(kind(), CodeKind::BASELINE);
-  baseline::BytecodeOffsetIterator offset_iterator(bytecode_offset_table(),
-                                                   bytecodes);
+  SBXCHECK_EQ(bytecodes, GetBaselineBytecodeArray());
   Handle<BytecodeArray> bytecodes_handle(
       reinterpret_cast<Address*>(&bytecodes));
   interpreter::BytecodeArrayIterator bytecode_iterator(bytecodes_handle,
@@ -692,10 +690,10 @@ void Code::IterateDeoptimizationLiterals(RootVisitor* v) {
   }
 
   auto deopt_data = deoptimization_data();
-  if (deopt_data->ulength().value() == 0) return;
+  if (deopt_data->length().value() == 0) return;
 
   Tagged<DeoptimizationLiteralArray> literals = deopt_data->LiteralArray();
-  const uint32_t literals_length = literals->ulength().value();
+  const uint32_t literals_length = literals->length().value();
   for (uint32_t i = 0; i < literals_length; ++i) {
     Tagged<MaybeObject> maybe_literal = literals->get_raw(i);
     Tagged<HeapObject> heap_literal;

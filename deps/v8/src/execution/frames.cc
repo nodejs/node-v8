@@ -25,6 +25,7 @@
 #include "src/execution/frames-inl.h"
 #include "src/execution/vm-state-inl.h"
 #include "src/ic/ic-stats.h"
+#include "src/interpreter/bytecode-register.h"
 #include "src/logging/counters.h"
 #include "src/objects/abstract-code-inl.h"
 #include "src/objects/casting-inl.h"
@@ -197,6 +198,28 @@ StackFrameIterator::StackFrameIterator(Isolate* isolate,
 }
 #endif
 
+namespace {
+// With 16-byte stack alignment (V8_X64_16BYTE_STACK_ALIGNMENT), rsp is 16-byte
+// aligned at every call and every frame starts with the return address and the
+// caller's rbp, so the frame pointer of every V8 frame is 16-byte aligned.
+// Check that on every stack walk (GC, exceptions, stack traces, deopt). A
+// failure means that some code pushed an odd number of slots before a call;
+// running with --debug-code traps closer to the culprit.
+void DCheckFrameIsAligned(const StackFrame* frame) {
+#if defined(DEBUG) && V8_TARGET_ARCH_X64
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    if (frame == nullptr || frame->fp() == kNullAddress) return;
+    if (IsAligned(frame->fp(), 2 * kSystemPointerSize)) return;
+    FATAL(
+        "x64 16-byte stack alignment: misaligned frame pointer %p in frame of "
+        "type %d (pc %p)",
+        reinterpret_cast<void*>(frame->fp()), static_cast<int>(frame->type()),
+        reinterpret_cast<void*>(frame->pc()));
+  }
+#endif  // defined(DEBUG) && V8_TARGET_ARCH_X64
+}
+}  // namespace
+
 void StackFrameIterator::Advance() {
   DCHECK(!done());
   // Compute the state of the calling frame before restoring
@@ -229,6 +252,7 @@ void StackFrameIterator::Advance() {
            (frame_->type() == StackFrame::WASM_STACK_ENTRY &&
             type == StackFrame::WASM_STACK_EXIT));
     SetNewFrame(type, &state);
+    DCheckFrameIsAligned(frame_);
     return;
   }
 #endif
@@ -250,6 +274,7 @@ void StackFrameIterator::Advance() {
   }
   // Advance to the calling frame.
   SetNewFrame(type, &state);
+  DCheckFrameIsAligned(frame_);
   // When we're done iterating over the stack frames, the handler
   // chain must have been completely unwound. Except if we are only iterating
   // the first stack of the chain for wasm stack-switching.
@@ -307,6 +332,7 @@ void StackFrameIterator::Reset(ThreadLocalTop* top) {
 #endif
   handler_ = StackHandler::FromAddress(Isolate::handler(top));
   SetNewFrame(type, &state);
+  DCheckFrameIsAligned(frame_);
 }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -324,6 +350,7 @@ void StackFrameIterator::Reset(ThreadLocalTop* top, wasm::StackMemory* stack) {
                        CommonFrameConstants::kContextOrFrameTypeOffset));
   DCHECK(type == StackFrame::WASM_JSPI || type == StackFrame::WASM_STACK_EXIT);
   SetNewFrame(type, &state);
+  DCheckFrameIsAligned(frame_);
 }
 #endif
 
@@ -564,7 +591,8 @@ StackFrameIteratorForProfiler::StackFrameIteratorForProfiler(
     // the stack before kFunctionOffset.
     static_assert(StandardFrameConstants::kFunctionOffset <
                   StandardFrameConstants::kContextOffset);
-    if (IsValidStackAddress(state.fp +
+    if (IsValidFramePointer(state.fp) &&
+        IsValidStackAddress(state.fp +
                             StandardFrameConstants::kFunctionOffset)) {
       type = ComputeStackFrameType(&state);
       if (IsValidFrameType(type)) {
@@ -578,7 +606,7 @@ StackFrameIteratorForProfiler::StackFrameIteratorForProfiler(
   } else if (IsValidTop(top)) {
     type = ExitFrame::GetStateForFramePointer(Isolate::c_entry_fp(top), &state);
     top_frame_type_ = type;
-  } else if (IsValidStackAddress(fp)) {
+  } else if (IsValidFramePointer(fp)) {
     DCHECK_NE(fp, kNullAddress);
     state.fp = fp;
     state.sp = sp;
@@ -603,13 +631,15 @@ StackFrameIteratorForProfiler::StackFrameIteratorForProfiler(
       Address* top_location = nullptr;
       if (top_link_register_) {
         top_location = &top_link_register_;
-      } else if (IsValidStackAddress(sp)) {
+      } else if (IsValidStackAddress(sp) && IsAligned(sp, kSystemPointerSize)) {
         MSAN_MEMORY_IS_INITIALIZED(sp, kSystemPointerSize);
         top_location = reinterpret_cast<Address*>(sp);
       }
 
       std::optional<bool> is_interpreter_frame_pc =
-          IsInterpreterFramePc(isolate, *top_location, &state);
+          top_location == nullptr
+              ? std::nullopt
+              : IsInterpreterFramePc(isolate, *top_location, &state);
       // Since we're in a signal handler, the pc lookup might not be possible
       // since the required locks are taken by the same thread.
       if (!is_interpreter_frame_pc.has_value()) {
@@ -689,9 +719,13 @@ void StackFrameIteratorForProfiler::AdvanceOneFrame() {
   }
 }
 
+bool StackFrameIteratorForProfiler::IsValidFramePointer(Address fp) const {
+  return IsAligned(fp, kSystemPointerSize) && IsValidStackAddress(fp);
+}
+
 bool StackFrameIteratorForProfiler::IsValidState(
     const StackFrame::State& state) const {
-  return IsValidStackAddress(state.sp) && IsValidStackAddress(state.fp);
+  return IsValidStackAddress(state.sp) && IsValidFramePointer(state.fp);
 }
 
 bool StackFrameIteratorForProfiler::HasValidExitIfEntryFrame(
@@ -707,8 +741,7 @@ bool StackFrameIteratorForProfiler::HasValidExitIfEntryFrame(
   MSAN_MEMORY_IS_INITIALIZED(next_fast_c_call_fp_address, kSystemPointerSize);
   Address next_fast_c_call_fp = Memory<Address>(next_fast_c_call_fp_address);
   if (next_fast_c_call_fp != kNullAddress) {
-    if (!IsAligned(next_fast_c_call_fp, kSystemPointerSize) ||
-        !IsValidStackAddress(next_fast_c_call_fp)) {
+    if (!IsValidFramePointer(next_fast_c_call_fp)) {
       return false;
     }
     // EntryFrame::GetCallerState will use this FP and won't read the
@@ -730,10 +763,11 @@ bool StackFrameIteratorForProfiler::HasValidExitIfEntryFrame(
 }
 
 bool StackFrameIteratorForProfiler::IsValidExitFrame(Address fp) const {
-  if (!IsAligned(fp, kSystemPointerSize)) return false;
-  if (!IsValidStackAddress(fp)) return false;
+  if (!IsValidFramePointer(fp)) return false;
   Address sp = ExitFrame::ComputeStackPointer(fp);
-  if (!IsValidStackAddress(sp)) return false;
+  if (!IsAligned(sp, kSystemPointerSize) || !IsValidStackAddress(sp)) {
+    return false;
+  }
   StackFrame::State state;
   ExitFrame::FillState(fp, sp, &state);
   MSAN_MEMORY_IS_INITIALIZED(state.pc_address, sizeof(state.pc_address));
@@ -990,10 +1024,21 @@ StackFrame::Type StackFrameIterator::ComputeStackFrameType(
     case CodeKind::BUILTIN:
     case CodeKind::FOR_TESTING:
     case CodeKind::FOR_TESTING_JS: {
-      if (StackFrame::IsTypeMarker(marker)) break;
+      if (StackFrame::IsTypeMarker(marker)) {
+        // An INTERNAL frame can be set up with an associated interpreter or
+        // baseline entry trampoline code object when calling into runtime to
+        // handle tiering or stack checks.
+        DCHECK_IMPLIES(
+            lookup_result.value()->is_interpreter_trampoline_builtin() ||
+                lookup_result.value()->is_baseline_trampoline_builtin(),
+            StackFrame::MarkerToType(marker) == StackFrame::INTERNAL);
+        DCHECK(!lookup_result.value()->is_baseline_leave_frame_builtin());
+        break;
+      }
       return ComputeBuiltinFrameType(lookup_result.value());
     }
     case CodeKind::BASELINE:
+      DCHECK(!StackFrame::IsTypeMarker(marker));
       // Baseline code can be deoptimized by DiscardBaselineCodeVisitor.
       if (lookup_result.value()->marked_for_deoptimization()) {
         return StackFrame::INTERPRETED;
@@ -1010,6 +1055,7 @@ StackFrame::Type StackFrameIterator::ComputeStackFrameType(
       }
       return StackFrame::MAGLEV;
     case CodeKind::TURBOFAN_JS:
+      DCHECK(!StackFrame::IsTypeMarker(marker));
       return StackFrame::TURBOFAN_JS;
 #if V8_ENABLE_WEBASSEMBLY
     case CodeKind::JS_TO_WASM_FUNCTION:
@@ -1062,6 +1108,7 @@ StackFrame::Type StackFrameIteratorForProfiler::ComputeStackFrameType(
     return StackFrame::NO_FRAME_TYPE;
   }
 #endif
+  DCHECK(IsAligned(state->fp, kSystemPointerSize));
 
   // We use unauthenticated_pc because it may come from
   // fast_c_call_caller_pc_address, for which authentication does not work.
@@ -1110,6 +1157,15 @@ StackFrame::Type StackFrame::GetCallerState(State* state) const {
   return iterator_->ComputeStackFrameType(state);
 }
 
+void StackFrame::NotifyStackSlotWritten(Tagged<Object> value) const {
+#if V8_ENABLE_WEBASSEMBLY
+  if (!IsSmi(value) && iterator_ != nullptr &&
+      iterator_->wasm_stack() != nullptr) {
+    iterator_->wasm_stack()->set_contains_only_old_pointers(false);
+  }
+#endif
+}
+
 Address CommonFrame::GetCallerStackPointer() const {
   return fp() + CommonFrameConstants::kCallerSPOffset;
 }
@@ -1121,10 +1177,6 @@ void NativeFrame::ComputeCallerState(State* state) const {
       reinterpret_cast<Address*>(fp() + CommonFrameConstants::kCallerPCOffset));
   state->callee_pc = kNullAddress;
   state->constant_pool_address = nullptr;
-}
-
-Tagged<HeapObject> EntryFrame::unchecked_code() const {
-  return isolate()->builtins()->code(Builtin::kJSEntry);
 }
 
 void EntryFrame::ComputeCallerState(State* state) const {
@@ -1161,10 +1213,6 @@ void CWasmEntryFrame::Iterate(RootVisitor* v) const {
 #endif  // V8_ENABLE_DRUMBRAKE
 
 #endif  // V8_ENABLE_WEBASSEMBLY
-
-Tagged<HeapObject> ConstructEntryFrame::unchecked_code() const {
-  return isolate()->builtins()->code(Builtin::kJSConstructEntry);
-}
 
 void ExitFrame::ComputeCallerState(State* state) const {
   // Set up the caller state.
@@ -1574,6 +1622,11 @@ void ApiIndexedAccessorExitFrame::Print(
 Address CommonFrame::GetExpressionAddress(int n) const {
   const int offset = StandardFrameConstants::kExpressionsOffset;
   return fp() + offset - n * kSystemPointerSize;
+}
+
+void CommonFrame::SetExpression(int index, Tagged<Object> value) {
+  Memory<Address>(GetExpressionAddress(index)) = value.ptr();
+  NotifyStackSlotWritten(value);
 }
 
 Address UnoptimizedJSFrame::GetExpressionAddress(int n) const {
@@ -2408,13 +2461,6 @@ bool CommonFrame::HasTaggedOutgoingParams(
 #endif  // V8_ENABLE_WEBASSEMBLY
 }
 
-Tagged<HeapObject> TurbofanStubWithContextFrame::unchecked_code() const {
-  std::optional<Tagged<GcSafeCode>> code_lookup =
-      isolate()->heap()->GcSafeTryFindCodeForInnerPointer(pc());
-  if (!code_lookup.has_value()) return {};
-  return code_lookup.value();
-}
-
 void CommonFrame::IterateTurbofanJSOptimizedFrame(RootVisitor* v) const {
   DCHECK(!iterator_->IsStackFrameIteratorForProfiler());
 
@@ -2507,13 +2553,6 @@ void TurbofanJSFrame::Iterate(RootVisitor* v) const {
   return IterateTurbofanJSOptimizedFrame(v);
 }
 
-Tagged<HeapObject> StubFrame::unchecked_code() const {
-  std::optional<Tagged<GcSafeCode>> code_lookup =
-      isolate()->heap()->GcSafeTryFindCodeForInnerPointer(pc());
-  if (!code_lookup.has_value()) return {};
-  return code_lookup.value();
-}
-
 int StubFrame::LookupExceptionHandlerInTable() {
   Tagged<Code> code;
   int pc_offset = -1;
@@ -2553,20 +2592,22 @@ FrameSummaries StubFrame::Summarize(AllowAllocation allow_allocation) const {
   return summaries;
 }
 
+void JavaScriptFrame::set_receiver(Tagged<Object> value) {
+  Memory<Address>(GetParameterSlot(-1)) = value.ptr();
+  NotifyStackSlotWritten(value);
+}
+
 void JavaScriptFrame::SetParameterValue(int index, Tagged<Object> value) const {
   CHECK_LE(-1, index);
   CHECK(index == -1 ||
         static_cast<uint32_t>(index) <
             std::max(GetActualArgumentCount(), ComputeParametersCount()));
   Memory<Address>(GetParameterSlot(index)) = value.ptr();
+  NotifyStackSlotWritten(value);
 }
 
 bool JavaScriptFrame::IsConstructor() const {
   return IsConstructFrame(caller_fp());
-}
-
-Tagged<HeapObject> CommonFrameWithJSLinkage::unchecked_code() const {
-  return function()->code(isolate());
 }
 
 uint32_t TurbofanJSFrame::ComputeParametersCount() const {
@@ -2650,13 +2691,12 @@ Tagged<JSFunction> JavaScriptFrame::function() const {
   return Cast<JSFunction>(function_slot_object());
 }
 
-Tagged<Object> JavaScriptFrame::unchecked_function() const {
+Tagged<UnionOf<JSFunction, ArgumentsMarker>>
+JavaScriptFrame::unchecked_function() const {
   // During deoptimization of an optimized function, we may have yet to
   // materialize some closures on the stack. The arguments marker object
   // marks this case.
-  DCHECK(IsJSFunction(function_slot_object()) ||
-         ReadOnlyRoots(isolate()).arguments_marker() == function_slot_object());
-  return function_slot_object();
+  return Cast<UnionOf<JSFunction, ArgumentsMarker>>(function_slot_object());
 }
 
 Tagged<Object> CommonFrameWithJSLinkage::receiver() const {
@@ -2845,6 +2885,7 @@ void JavaScriptBuiltinContinuationWithCatchFrame::SetException(
   CHECK_EQ(ReadOnlyRoots(isolate()).the_hole_value(),
            Tagged<Object>(Memory<Address>(exception_argument_slot)));
   Memory<Address>(exception_argument_slot) = exception.ptr();
+  NotifyStackSlotWritten(exception);
 }
 
 FrameSummary::JavaScriptFrameSummary::JavaScriptFrameSummary(
@@ -2884,9 +2925,11 @@ void FrameSummary::JavaScriptFrameSummary::EnsureSourcePositionsAvailable() {
 
 bool FrameSummary::JavaScriptFrameSummary::AreSourcePositionsAvailable() const {
   if (!v8_flags.enable_lazy_source_positions) return true;
-  Tagged<SharedFunctionInfo> sfi = function()->shared();
-  return sfi->HasBytecodeArray() &&
-         sfi->GetBytecodeArray(isolate())->HasSourcePositionTable();
+  if (Tagged<BytecodeArray> bytecode;
+      TryCast(abstract_code_->ToUnionType(), &bytecode)) {
+    return bytecode->HasSourcePositionTable();
+  }
+  return false;
 }
 
 bool FrameSummary::JavaScriptFrameSummary::is_subject_to_debugging() const {
@@ -3223,6 +3266,8 @@ FrameSummaries OptimizedJSFrame::Summarize(
   // would parse every value in every inlined frame.
 
   Tagged<DeoptimizationLiteralArray> literal_array = data->LiteralArray();
+  Tagged<ProtectedDeoptimizationLiteralArray> protected_literal_array =
+      data->ProtectedLiteralArray();
 
   // Lightweight walk: resolve function and receiver from live frame headers
   // and build JavaScriptFrameSummary objects directly.
@@ -3258,18 +3303,28 @@ FrameSummaries OptimizedJSFrame::Summarize(
         continue;
       }
 
-      bool is_builtin_cont =
-          (opcode == TranslationOpcode::JAVASCRIPT_BUILTIN_CONTINUATION_FRAME ||
-           opcode == TranslationOpcode::
-                         JAVASCRIPT_BUILTIN_CONTINUATION_WITH_CATCH_FRAME);
-
       int bytecode_offset = it.NextOperand();
-      int sfi_id = it.NextOperand();
-      Tagged<SharedFunctionInfo> sfi =
-          Cast<SharedFunctionInfo>(literal_array->get(sfi_id));
+      it.NextOperand();  // Skip SFI; BytecodeArray comes from protected data.
 
-      // Skip remaining header operands to reach the values.
-      it.SkipOperands(TranslationOpcodeOperandCount(opcode) - 2);
+      Tagged<AbstractCode> abstract_code;
+      int code_offset;
+      if (IsTranslationInterpreterFrameOpcode(opcode)) {
+        int bytecode_array_id = it.NextOperand();
+        abstract_code = Cast<AbstractCode>(TrustedCast<BytecodeArray>(
+            protected_literal_array->get(bytecode_array_id)));
+        code_offset = bytecode_offset;
+        it.SkipOperands(TranslationOpcodeOperandCount(opcode) - 3);
+      } else {
+        DCHECK(opcode ==
+                   TranslationOpcode::JAVASCRIPT_BUILTIN_CONTINUATION_FRAME ||
+               opcode == TranslationOpcode::
+                             JAVASCRIPT_BUILTIN_CONTINUATION_WITH_CATCH_FRAME);
+        code_offset = 0;
+        abstract_code = Cast<AbstractCode>(
+            isolate()->builtins()->code(Builtins::GetBuiltinFromBytecodeOffset(
+                BytecodeOffset(bytecode_offset))));
+        it.SkipOperands(TranslationOpcodeOperandCount(opcode) - 2);
+      }
 
       // Resolve closure and receiver from the live frame.  The closure is
       // always tagged (LITERAL or TAGGED_STACK_SLOT), but the receiver is
@@ -3286,18 +3341,6 @@ FrameSummaries OptimizedJSFrame::Summarize(
       if (!receiver_obj.has_value()) {
         needs_full_walk = true;
         break;
-      }
-
-      Tagged<AbstractCode> abstract_code;
-      int code_offset;
-      if (is_builtin_cont) {
-        code_offset = 0;
-        abstract_code = Cast<AbstractCode>(
-            isolate()->builtins()->code(Builtins::GetBuiltinFromBytecodeOffset(
-                BytecodeOffset(bytecode_offset))));
-      } else {
-        code_offset = bytecode_offset;
-        abstract_code = Cast<AbstractCode>(sfi->GetBytecodeArray(isolate()));
       }
 
       FrameSummary::JavaScriptFrameSummary summary(
@@ -3337,8 +3380,6 @@ FrameSummaries OptimizedJSFrame::SummarizeFull(
   bool is_constructor = IsConstructor();
   for (auto it = translated.begin(); it != translated.end(); it++) {
     if (TranslatedFrame::IsJavaScriptFrame(it->kind())) {
-      DirectHandle<SharedFunctionInfo> shared_info = it->shared_info();
-
       // The translation commands are ordered and the function is always
       // at the first position, and the receiver is next.
       TranslatedFrame::iterator translated_values = it->begin();
@@ -3382,8 +3423,7 @@ FrameSummaries OptimizedJSFrame::SummarizeFull(
       } else {
         DCHECK_EQ(it->kind(), TranslatedFrame::kUnoptimizedFunction);
         code_offset = it->bytecode_offset().ToInt();
-        abstract_code =
-            direct_handle(shared_info->abstract_code(isolate()), isolate());
+        abstract_code = Cast<AbstractCode>(it->bytecode_array());
       }
 
       // Append full summary of the encountered JS frame.
@@ -3579,8 +3619,46 @@ Tagged<BytecodeArray> UnoptimizedJSFrame::GetBytecodeArray() const {
   return TrustedCast<BytecodeArray>(GetExpression(index));
 }
 
+Tagged<BytecodeArray> UnoptimizedJSFrame::GetOriginalBytecodeArray() const {
+  auto bytecodes = function()->shared()->GetBytecodeArrays(isolate());
+  Tagged<BytecodeArray> frame_bytecode = GetBytecodeArray();
+  SBXCHECK_EQ(bytecodes.active, frame_bytecode);
+  return bytecodes.original;
+}
+
+namespace {
+// Validates that an interpreter register index points to a legitimate register
+// in the unoptimized frame: either a local register in the register file,
+// a parameter passed by the caller, or a recognized fixed frame
+// pseudo-register. This prevents out-of-bounds reads into adjacent frames or
+// into the frame linkage gap (saved FP / return address) between the context
+// and parameters.
+bool IsValidInterpreterRegisterIndex(Tagged<BytecodeArray> bytecode_array,
+                                     int register_index) {
+  if (register_index >= 0) {
+    return register_index < bytecode_array->register_count();
+  }
+  if (bytecode_array->parameter_count() > 0) {
+    int max_param_reg = interpreter::Register::FromParameterIndex(0).index();
+    int min_param_reg = interpreter::Register::FromParameterIndex(
+                            bytecode_array->parameter_count() - 1)
+                            .index();
+    if (register_index >= min_param_reg && register_index <= max_param_reg) {
+      return true;
+    }
+  }
+  return register_index == interpreter::Register::current_context().index() ||
+         register_index == interpreter::Register::function_closure().index() ||
+         register_index == interpreter::Register::bytecode_array().index() ||
+         register_index == interpreter::Register::bytecode_offset().index() ||
+         register_index == interpreter::Register::feedback_vector().index();
+}
+}  // namespace
+
 Tagged<Object> UnoptimizedJSFrame::ReadInterpreterRegister(
     int register_index) const {
+  Tagged<BytecodeArray> bytecode_array = GetBytecodeArray();
+  SBXCHECK(IsValidInterpreterRegisterIndex(bytecode_array, register_index));
   const int index = UnoptimizedFrameConstants::kRegisterFileExpressionIndex;
   DCHECK_EQ(UnoptimizedFrameConstants::kRegisterFileFromFp,
             UnoptimizedFrameConstants::kExpressionsOffset -
@@ -3588,12 +3666,26 @@ Tagged<Object> UnoptimizedJSFrame::ReadInterpreterRegister(
   return GetExpression(index + register_index);
 }
 
+void UnoptimizedJSFrame::SetFeedbackVector(
+    Tagged<FeedbackVector> feedback_vector) {
+  const int offset = InterpreterFrameConstants::kFeedbackVectorFromFp;
+  Memory<Address>(fp() + offset) = feedback_vector.ptr();
+  NotifyStackSlotWritten(feedback_vector);
+}
+
 FrameSummaries UnoptimizedJSFrame::Summarize(
     AllowAllocation allow_allocation) const {
+  Tagged<JSFunction> function;
+  if (!TryCast(unchecked_function(), &function)) [[unlikely]] {
+    // During deoptimization, inlined escape-analyzed closures may still hold
+    // `arguments_marker` until Deoptimizer::MaterializeHeapObjects finishes.
+    // Such frames have no meaningful summary yet, so skip them.
+    return FrameSummaries{};
+  }
   DirectHandle<AbstractCode> abstract_code(
       Cast<AbstractCode>(GetBytecodeArray()), isolate());
   FrameSummary::JavaScriptFrameSummary summary(
-      isolate(), receiver(), function(), *abstract_code, GetBytecodeOffset(),
+      isolate(), receiver(), function, *abstract_code, GetBytecodeOffset(),
       IsConstructor());
   return FrameSummaries(summary);
 }
@@ -3625,12 +3717,6 @@ void InterpretedFrame::PatchBytecodeArray(
   SetExpression(index, bytecode_array);
 }
 
-Tagged<BytecodeArray> InterpretedFrame::GetOriginalBytecodeArray() const {
-  auto bytecodes = function()->shared()->GetBytecodeArrays(isolate());
-  SBXCHECK_EQ(bytecodes.active, GetBytecodeArray());
-  return bytecodes.original;
-}
-
 int BaselineFrame::GetBytecodeOffset() const {
   Tagged<Code> code = LookupCode();
   return code->GetBytecodeOffsetForBaselinePC(this->pc(), GetBytecodeArray());
@@ -3644,6 +3730,7 @@ intptr_t BaselineFrame::GetPCForBytecodeOffset(int bytecode_offset) const {
 
 void BaselineFrame::PatchContext(Tagged<Context> value) {
   Memory<Address>(fp() + BaselineFrameConstants::kContextOffset) = value.ptr();
+  NotifyStackSlotWritten(value);
 }
 
 Tagged<JSFunction> BuiltinFrame::function() const {
@@ -3659,6 +3746,11 @@ uint32_t BuiltinFrame::ComputeParametersCount() const {
 }
 
 #if V8_ENABLE_WEBASSEMBLY
+void TypedFrame::ComputeCallerState(State* state) const {
+  CommonFrame::ComputeCallerState(state);
+  UnwindWasmReturnFromSegment(state);
+}
+
 void TypedFrame::UnwindWasmReturnFromSegment(State* state) const {
   if (v8_flags.wasm_growable_stacks && iterator_->wasm_stack() != nullptr &&
       state->fp != kNullAddress && *state->pc_address != kNullAddress) {
@@ -3680,11 +3772,6 @@ void TypedFrame::UnwindWasmReturnFromSegment(State* state) const {
       state->sp = current_fp + StandardFrameConstants::kCallerSPOffset;
     }
   }
-}
-
-void WasmFrame::ComputeCallerState(State* state) const {
-  TypedFrame::ComputeCallerState(state);
-  UnwindWasmReturnFromSegment(state);
 }
 
 void WasmFrame::Print(StringStream* accumulator, PrintMode mode, int index,
@@ -3851,12 +3938,12 @@ void WasmDebugBreakFrame::Iterate(RootVisitor* v) const {
       wasm::GetWasmCodeManager()->LookupCodeAndSafepoint(isolate(),
                                                          caller_pc());
   if (!safepoint_entry.is_initialized()) {
-    // Trap handler traps from non-debugging code also enter a WASM_DEBUG_BREAK
-    // frame via kWasmTrapHandlerThrowTrap, but do not emit safepoints with
-    // callee-saved registers. In that case, there are no tagged registers to
-    // iterate. Debugging code, however, must always have an initialized
-    // safepoint.
-    DCHECK(!code || !code->for_debugging());
+    // Trap handler traps from non-inspectable code also enter a
+    // WASM_DEBUG_BREAK frame via kWasmTrapHandlerThrowTrap, but do not emit
+    // safepoints with callee-saved registers. In that case, there are no tagged
+    // registers to iterate. Inspectable debugging code, however, must always
+    // have an initialized safepoint.
+    DCHECK(!code || !code->is_inspectable());
     return;
   }
   uint32_t tagged_register_indexes = safepoint_entry.tagged_register_indexes();
@@ -4017,10 +4104,6 @@ FrameSummaries WasmInterpreterEntryFrame::Summarize(
   return summaries;
 }
 
-Tagged<HeapObject> WasmInterpreterEntryFrame::unchecked_code() const {
-  return {};
-}
-
 Tagged<WasmInstanceObject> WasmInterpreterEntryFrame::wasm_instance() const {
   Tagged<Object> instance(Memory<Address>(
       fp() + WasmInterpreterFrameConstants::kWasmInstanceObjectOffset));
@@ -4069,9 +4152,9 @@ void WasmJspiFrame::GetStateForJumpBuffer(wasm::JumpBuffer* jmpbuf,
   DCHECK_NE(*state->pc_address, kNullAddress);
 }
 
-int WasmLiftoffSetupFrame::GetDeclaredFunctionIndex() const {
+int WasmLiftoffSetupFrame::GetDefinedFunctionIndex() const {
   Tagged<Object> func_index(Memory<Address>(
-      sp() + WasmLiftoffSetupFrameConstants::kDeclaredFunctionIndexOffset));
+      sp() + WasmLiftoffSetupFrameConstants::kDefinedFunctionIndexOffset));
   return Smi::ToInt(func_index);
 }
 
@@ -4092,7 +4175,6 @@ Address WasmLiftoffSetupFrame::CallingPC() const {
 
 void WasmLiftoffSetupFrame::ComputeCallerState(State* state) const {
   TypedFrame::ComputeCallerState(state);
-  UnwindWasmReturnFromSegment(state);
   // Unlike {CallingPC}, which only runs at safepoints, this can run on a
   // profiler tick: the setup builtin sets the frame marker a few instructions
   // before it signs and spills the calling PC, so the slot can still be
@@ -4111,7 +4193,7 @@ void WasmLiftoffSetupFrame::Iterate(RootVisitor* v) const {
                       wasm_instance_data_slot());
 
   wasm::NativeModule* native_module = GetNativeModule();
-  int func_index = GetDeclaredFunctionIndex() +
+  int func_index = GetDefinedFunctionIndex() +
                    native_module->module()->num_imported_functions;
 
   // Scan the spill slots of the parameter registers. Parameters in WebAssembly
@@ -4191,6 +4273,16 @@ void PrintFunctionSource(StringStream* accumulator,
 
 void JavaScriptFrame::Print(StringStream* accumulator, PrintMode mode,
                             int index, AllowAllocation allow_allocation) const {
+  if (!IsJSFunction(unchecked_function())) [[unlikely]] {
+    // During deoptimization, inlined escape-analyzed closures may still hold
+    // `arguments_marker` until Deoptimizer::MaterializeHeapObjects finishes.
+    DisallowGarbageCollection no_gc;
+    PrintIndex(accumulator, mode, index);
+    PrintFrameKind(accumulator);
+    accumulator->Add("<unmaterialized function> [pc: %p]\n",
+                     reinterpret_cast<void*>(maybe_unauthenticated_pc()));
+    return;
+  }
   DirectHandle<SharedFunctionInfo> shared(function()->shared(), isolate());
   if (allow_allocation) {
     SharedFunctionInfo::EnsureSourcePositionsAvailable(isolate(), shared);
@@ -4267,6 +4359,13 @@ void JavaScriptFrame::Print(StringStream* accumulator, PrintMode mode,
     while (context->IsWithContext()) {
       context = context->previous();
       DCHECK(!context.is_null());
+    }
+    // If the frame is printed before the function allocates its own context
+    // (e.g. on a stack overflow in the prologue), this->context() can still be
+    // the enclosing NativeContext, which holds no local variables and stores
+    // untagged inline EmbedderDataSlots.
+    if (IsNativeContext(context)) {
+      context = Tagged<Context>();
     }
   }
 

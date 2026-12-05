@@ -5,7 +5,8 @@
 """Entry point for metagen metadata generation.
 
 Drives a libclang harvest of V8_OBJECT / V8_IT_-annotated C++ class
-declarations and emits `instance-types.h` and `layouts.json` for Torque.
+declarations and emits `instance-types.h` and `layouts.json` for Torque, plus
+(optionally) `sandbox-field-offsets.cc` for SandboxTesting.
 One invocation per build dir; ninja calls us from `BUILD.gn`.
 """
 
@@ -29,6 +30,7 @@ if __name__ == "__main__":
 from metagen import compile_flags  # noqa: E402
 from metagen import instance_types as it  # noqa: E402
 from metagen import layout_ir  # noqa: E402
+from metagen import sandbox_offsets  # noqa: E402
 
 
 def _write_depfile(depfile: str, output: str, deps: list[str]) -> None:
@@ -112,7 +114,8 @@ def main() -> int:
       "--out",
       required=True,
       help="Directory to write instance-types.h and layouts.json into; "
-      "--enable-layout-positions also adds layout-positions.json.")
+      "--enable-layout-positions adds layout-positions.json and "
+      "--emit-sandbox-field-offsets adds sandbox-field-offsets.cc.")
   p.add_argument(
       "--enable-layout-positions",
       action="store_true",
@@ -120,12 +123,16 @@ def main() -> int:
       "layout-positions.json. This is separate so "
       "position-only changes need not invalidate layout consumers.")
   p.add_argument(
+      "--emit-sandbox-field-offsets",
+      action="store_true",
+      help="Also write sandbox-field-offsets.cc with in-sandbox instance types "
+      "and field offsets for SandboxTesting.")
+  p.add_argument(
       "--depfile",
       default=None,
-      help="Path to write a ninja depfile recording the files the "
-      "harvest read a class declaration, base or marker definition out "
-      "of. Only the driver is a declared build input, so without this "
-      "an edit to one of them leaves the output stale.")
+      help="Path to write a ninja depfile recording the checkout headers "
+      "included by the parse. Only the driver is a declared build input, so "
+      "without this an edit to an included header leaves the output stale.")
   # TODO(jgruber): Remove --check once metagen is the sole IT source and the
   # Torque reference path (v8_use_metagen=false) is gone.
   p.add_argument(
@@ -366,28 +373,30 @@ def main() -> int:
 
   cpp_res = cpp_hier.scan_cpp(v8_root, driver_path, flags, parse_cwd=parse_cwd)
 
-  # Layout extraction adds the declarations it reads to the visited set.
-  # The depfile includes their source files.
   try:
     layout_config = layout_extract.extract_config(cpp_res.parsed)
     layouts = layout_extract.extract_layouts(cpp_res.parsed, v8_root)
-    layout_json = layout_ir.serialize_document(layout_config, layouts)
+    tagged_types = layout_extract.extract_tagged_types(cpp_res.parsed)
+    layout_json = layout_ir.serialize_document(layout_config, layouts,
+                                               tagged_types)
     if args.enable_layout_positions:
       layout_positions_json = layout_ir.serialize_positions(layouts)
   except layout_ir.LayoutError as e:
     print(f"[metagen] layout extraction failed: {e}", file=sys.stderr)
     return 1
-  verbose_print(f"  extracted {len(layouts)} layouts")
+  verbose_print(
+      f"  extracted {len(layouts)} layouts, {len(tagged_types)} tagged types")
 
-  visited_files = cpp_hier.visited_files(cpp_res.parsed.visited, v8_root)
+  included_files = cpp_hier.included_files(
+      cpp_res.parsed.tu, v8_root, parse_cwd=parse_cwd)
   verbose_print(f"  {len(cpp_res.classes)} classes, "
-                f"{len(visited_files)} visited files (from C++)")
+                f"{len(included_files)} included files (from C++)")
   classes = cpp_res.classes
 
-  # Write the depfile with the files containing visited declarations.
+  # Write the depfile with the checkout headers included by the parse.
   # --check writes no output, so no depfile needed there.
   if args.depfile and not args.check:
-    deps = visited_files
+    deps = included_files
     if flags_dependency:
       deps = deps + [flags_dependency]
     _write_depfile(args.depfile, path, deps)
@@ -475,6 +484,15 @@ def main() -> int:
   if args.enable_layout_positions:
     _write_if_changed(
         os.path.join(out_dir, "layout-positions.json"), layout_positions_json,
+        verbose_print)
+  if args.emit_sandbox_field_offsets:
+    try:
+      sandbox_cc = sandbox_offsets.emit_sandbox_field_offsets(tree, layouts)
+    except ValueError as e:
+      print(f"[metagen] sandbox field offsets failed: {e}", file=sys.stderr)
+      return 1
+    _write_if_changed(
+        os.path.join(out_dir, "sandbox-field-offsets.cc"), sandbox_cc,
         verbose_print)
   return 0
 

@@ -316,8 +316,7 @@ class Object : public AllStatic {
 
   // ES6 section 7.3.9 GetMethod
   V8_WARN_UNUSED_RESULT static MaybeDirectHandle<Object> GetMethod(
-      Isolate* isolate, DirectHandle<JSReceiver> receiver,
-      DirectHandle<Name> name);
+      Isolate* isolate, DirectHandle<JSAny> receiver, DirectHandle<Name> name);
 
   // ES6 section 7.3.17 CreateListFromArrayLike
   V8_WARN_UNUSED_RESULT static MaybeDirectHandle<FixedArray>
@@ -745,23 +744,6 @@ class Relocatable {
  private:
   Isolate* isolate_;
   Relocatable* prev_;
-};
-
-// BooleanBit is a helper class for setting and getting a bit in an integer.
-class BooleanBit : public AllStatic {
- public:
-  static inline bool get(int value, int bit_position) {
-    return (value & (1 << bit_position)) != 0;
-  }
-
-  static inline int set(int value, int bit_position, bool v) {
-    if (v) {
-      value |= (1 << bit_position);
-    } else {
-      value &= ~(1 << bit_position);
-    }
-    return value;
-  }
 };
 
 // This is an RAII helper class to emit a store-store memory barrier when
