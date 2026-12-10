@@ -57,6 +57,9 @@ class MaglevGraphVerifier {
   void PostPhiProcessing() {}
 
   ProcessResult Process(Dead* node, const ProcessingState& state) {
+    if (graph_labeller_ != nullptr) {
+      CHECK_GE(graph_labeller_->NodeId(node), 0);
+    }
     node->VerifyInputs();
     if (v8_flags.maglev_verify_dominance) {
       MarkDefined(node);
@@ -66,26 +69,39 @@ class MaglevGraphVerifier {
 
   template <typename NodeT>
   ProcessResult Process(NodeT* node, const ProcessingState& state) {
+    if (graph_labeller_ != nullptr) {
+      CHECK_GE(graph_labeller_->NodeId(node), 0);
+    }
     if (!verify_sweepable_dead_nodes_ &&
         DeadNodeSweepingProcessor::IsSweepableDeadNode(node)) {
       return ProcessResult::kContinue;
     }
+    VerifyInputOpcodes(node);
+    node->VerifyInputs();
+    VerifyDominanceAndMarkDefined(node);
+    return ProcessResult::kContinue;
+  }
+
+ private:
+  // Keep node-independent checks out of Process<NodeT> (and out-of-line) to
+  // avoid instantiating and inlining them for every Maglev node type.
+  static V8_NOINLINE void VerifyInputOpcodes(NodeBase* node) {
     for (Input input : node->inputs()) {
       Opcode op = input.node()->opcode();
       CHECK_GE(op, kFirstOpcode);
       CHECK_LE(op, kLastOpcode);
     }
-    node->VerifyInputs();
+  }
+
+  V8_NOINLINE void VerifyDominanceAndMarkDefined(NodeBase* node) {
     if (v8_flags.maglev_verify_dominance) {
       VerifyInputDominance(node);
       VerifyEagerDeoptFrameDominance(node);
       VerifyLazyDeoptFrameDominance(node);
       MarkDefined(node);
     }
-    return ProcessResult::kContinue;
   }
 
- private:
   void VerifyPredecessors(BasicBlock* block) {
     if (block->is_loop()) {
       CHECK_GE(block->predecessor_count(), 1);

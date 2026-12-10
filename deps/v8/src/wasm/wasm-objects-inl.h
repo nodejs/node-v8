@@ -360,8 +360,12 @@ WTI_PROTECTED_POINTER_ACCESSORS(data_segments,
                                 kProtectedDataSegmentsOffset)
 WTI_TAGGED_ACCESSORS(element_segments, Tagged<FixedArray>,
                      kElementSegmentsOffset)
-PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, break_on_entry, uint8_t,
-                    kBreakOnEntryOffset)
+bool WasmTrustedInstanceData::break_on_entry() const {
+  return RELAXED_READ_UINT8_FIELD(this, kBreakOnEntryOffset) != 0;
+}
+void WasmTrustedInstanceData::set_break_on_entry(bool value) {
+  RELAXED_WRITE_UINT8_FIELD(this, kBreakOnEntryOffset, value ? 1 : 0);
+}
 
 WTI_OPTIONAL_TAGGED_ACCESSORS(instance_object, Tagged<WasmInstanceObject>,
                               kInstanceObjectOffset)
@@ -380,14 +384,13 @@ WTI_PROTECTED_POINTER_ACCESSORS(dispatch_tables, ProtectedFixedArray,
 WTI_PROTECTED_POINTER_ACCESSORS(dispatch_table_for_imports,
                                 WasmDispatchTableForImports,
                                 kProtectedDispatchTableForImportsOffset)
-WTI_PROTECTED_POINTER_ACCESSORS(tags_table, TrustedFixedArray,
-                                kProtectedTagsTableOffset)
 #if V8_ENABLE_DRUMBRAKE
 WTI_PROTECTED_POINTER_ACCESSORS(interpreter_handle,
                                 TrustedManaged<wasm::InterpreterHandle>,
                                 kProtectedInterpreterHandleOffset)
 #endif  // V8_ENABLE_DRUMBRAKE
 #undef WTI_PROTECTED_POINTER_ACCESSORS
+WTI_OPTIONAL_TAGGED_ACCESSORS(tags_table, Tagged<FixedArray>, kTagsTableOffset)
 WTI_TAGGED_ACCESSORS(func_refs, Tagged<FixedArray>, kFuncRefsOffset)
 WTI_TAGGED_ACCESSORS(managed_object_maps, Tagged<FixedArray>,
                      kManagedObjectMapsOffset)
@@ -686,19 +689,43 @@ struct CastTraits<WasmExportedFunction> {
 Tagged<WasmTrustedInstanceData> WasmImportData::importing_instance_data()
     const {
   DCHECK(has_importing_instance_data());
-  return protected_importing_instance_data_.load();
+  return TrustedCast<WasmTrustedInstanceData>(
+      protected_importing_instance_data_or_wrapper_handle_.load());
 }
 void WasmImportData::set_importing_instance_data(
     Tagged<WasmTrustedInstanceData> value, WriteBarrierMode mode) {
-  protected_importing_instance_data_.store(this, value, mode);
+  protected_importing_instance_data_or_wrapper_handle_.store(this, value, mode);
 }
 bool WasmImportData::has_importing_instance_data() const {
-  return !protected_importing_instance_data_.load().is_null();
+  Tagged<UnionOf<WasmTrustedInstanceData, TrustedForeign>> value =
+      protected_importing_instance_data_or_wrapper_handle_.load();
+  return !value.is_null() && IsWasmTrustedInstanceData(value);
 }
 void WasmImportData::clear_importing_instance_data() {
-  protected_importing_instance_data_.store(this, {}, SKIP_WRITE_BARRIER);
+  protected_importing_instance_data_or_wrapper_handle_.store(
+      this, {}, SKIP_WRITE_BARRIER);
 }
 
+Tagged<TrustedManaged<wasm::WasmWrapperHandle>> WasmImportData::wrapper_handle()
+    const {
+  DCHECK(has_wrapper_handle());
+  return TrustedCast<TrustedManaged<wasm::WasmWrapperHandle>>(
+      protected_importing_instance_data_or_wrapper_handle_.load());
+}
+void WasmImportData::set_wrapper_handle(
+    Tagged<TrustedManaged<wasm::WasmWrapperHandle>> value,
+    WriteBarrierMode mode) {
+  protected_importing_instance_data_or_wrapper_handle_.store(this, value, mode);
+}
+bool WasmImportData::has_wrapper_handle() const {
+  Tagged<UnionOf<WasmTrustedInstanceData, TrustedForeign>> value =
+      protected_importing_instance_data_or_wrapper_handle_.load();
+  return !value.is_null() && IsTrustedForeign(value);
+}
+void WasmImportData::clear_wrapper_handle() {
+  protected_importing_instance_data_or_wrapper_handle_.store(
+      this, {}, SKIP_WRITE_BARRIER);
+}
 
 Tagged<NativeContext> WasmImportData::native_context() const {
   return native_context_.load();
@@ -751,9 +778,23 @@ void WasmImportData::clear_padding() {
 
 // WasmInternalFunction
 
+WasmInternalFunction::WasmInternalFunction(const AllocationWitness& witness,
+                                           Isolate* isolate,
+                                           Tagged<WasmImplicitArg> implicit_arg,
+                                           int function_index,
+                                           WasmCodePointer call_target,
+                                           const wasm::CanonicalSig* sig)
+    : ExposedTrustedObject(witness.roots().wasm_internal_function_map()),
+      protected_implicit_arg_(witness, implicit_arg),
+      external_(witness.roots().undefined_value()),
+      function_index_(Smi::FromInt(function_index)),
+      call_target_(call_target),
+      sig_(reinterpret_cast<Address>(sig)) {
+  InitAndPublish(isolate);
+}
+
 // {implicit_arg} will be a WasmTrustedInstanceData or a WasmImportData.
 Tagged<WasmImplicitArg> WasmInternalFunction::implicit_arg() const {
-  DCHECK(has_implicit_arg());
   return protected_implicit_arg_.load();
 }
 
@@ -763,17 +804,6 @@ Tagged<WasmTrustedInstanceData> WasmInternalFunction::instance_data() const {
     return TrustedCast<WasmTrustedInstanceData>(arg);
   }
   return TrustedCast<WasmImportData>(arg)->importing_instance_data();
-}
-
-void WasmInternalFunction::set_implicit_arg(Tagged<WasmImplicitArg> value,
-                                            WriteBarrierMode mode) {
-  protected_implicit_arg_.store(this, value, mode);
-}
-bool WasmInternalFunction::has_implicit_arg() const {
-  return !protected_implicit_arg_.load().is_null();
-}
-void WasmInternalFunction::clear_implicit_arg() {
-  protected_implicit_arg_.store(this, {}, SKIP_WRITE_BARRIER);
 }
 
 Tagged<UnionOf<JSFunction, Undefined>> WasmInternalFunction::external() const {
@@ -787,43 +817,29 @@ void WasmInternalFunction::set_external(
 int WasmInternalFunction::function_index() const {
   return function_index_.load().value();
 }
-void WasmInternalFunction::set_function_index(int value) {
-  function_index_.store_no_write_barrier(Smi::FromInt(value));
-}
-
-uint32_t WasmInternalFunction::raw_call_target() const {
-  return raw_call_target_.value();
-}
-void WasmInternalFunction::set_raw_call_target(uint32_t value) {
-  raw_call_target_ = WasmCodePointer{value};
-}
 
 const wasm::CanonicalSig* WasmInternalFunction::sig() const {
   return reinterpret_cast<const wasm::CanonicalSig*>(sig_.value());
 }
-void WasmInternalFunction::set_sig(const wasm::CanonicalSig* value) {
-  sig_.set_value(reinterpret_cast<Address>(value));
+
+WasmCodePointer WasmInternalFunction::call_target() const {
+  return call_target_;
 }
 
 // WasmFuncRef
+WasmFuncRef::WasmFuncRef(const AllocationWitness& witness,
+                         Tagged<WasmInternalFunction> internal, Tagged<Map> rtt)
+    : HeapObject(witness, rtt), trusted_internal_(witness, internal) {
+  DCHECK_EQ(WASM_FUNC_REF_TYPE, rtt->instance_type());
+  DCHECK_EQ(WasmFuncRef::kSize, rtt->instance_size());
+  DCHECK(IsWasmTypeInfo(rtt->constructor_or_back_pointer()));
+  DCHECK_EQ(rtt->wasm_type_info()->type_index(), internal->sig()->index());
+}
+
 Tagged<WasmInternalFunction> WasmFuncRef::internal(
     IsolateForSandbox isolate) const {
   return trusted_internal_.load(isolate);
 }
-Tagged<WasmInternalFunction> WasmFuncRef::internal(IsolateForSandbox isolate,
-                                                   AcquireLoadTag) const {
-  return trusted_internal_.Acquire_Load(isolate);
-}
-void WasmFuncRef::set_internal(Tagged<WasmInternalFunction> value,
-                               WriteBarrierMode mode) {
-  trusted_internal_.store(this, value, mode);
-}
-void WasmFuncRef::set_internal(Tagged<WasmInternalFunction> value,
-                               ReleaseStoreTag, WriteBarrierMode mode) {
-  trusted_internal_.Release_Store(this, value, mode);
-}
-bool WasmFuncRef::has_internal() const { return !trusted_internal_.is_empty(); }
-void WasmFuncRef::clear_internal() { trusted_internal_.clear(this); }
 
 // WasmFunctionData
 Tagged<WasmInternalFunction> WasmFunctionData::internal() const {
@@ -859,18 +875,11 @@ void WasmFunctionData::set_js_promise_flags(int value) {
 // WasmExportedFunctionData
 Tagged<WasmTrustedInstanceData> WasmExportedFunctionData::instance_data()
     const {
-  DCHECK(has_instance_data());
   return protected_instance_data_.load();
 }
 void WasmExportedFunctionData::set_instance_data(
     Tagged<WasmTrustedInstanceData> value, WriteBarrierMode mode) {
   protected_instance_data_.store(this, value, mode);
-}
-bool WasmExportedFunctionData::has_instance_data() const {
-  return !protected_instance_data_.load().is_null();
-}
-void WasmExportedFunctionData::clear_instance_data() {
-  protected_instance_data_.store(this, {}, SKIP_WRITE_BARRIER);
 }
 
 Tagged<Code> WasmExportedFunctionData::c_wrapper_code(
@@ -909,11 +918,6 @@ bool WasmExportedFunctionData::is_promising() const {
          wasm::kPromise;
 }
 
-WasmCodePointer WasmInternalFunction::call_target() { return raw_call_target_; }
-void WasmInternalFunction::set_call_target(WasmCodePointer code_pointer) {
-  raw_call_target_ = code_pointer;
-}
-
 // WasmCapiFunctionData
 Tagged<CppGCManagedBase> WasmCapiFunctionData::embedder_data() const {
   return embedder_data_.load();
@@ -921,6 +925,10 @@ Tagged<CppGCManagedBase> WasmCapiFunctionData::embedder_data() const {
 void WasmCapiFunctionData::set_embedder_data(Tagged<CppGCManagedBase> value,
                                              WriteBarrierMode mode) {
   embedder_data_.store(this, value, mode);
+}
+Address WasmCapiFunctionData::callback() const { return callback_.value(); }
+void WasmCapiFunctionData::set_callback(Address value) {
+  callback_.set_value(value);
 }
 
 // WasmCapiFunction
@@ -957,11 +965,11 @@ void WasmTypeInfo::set_canonical_type(uint32_t value) {
   canonical_type_ = value;
 }
 
-uint32_t WasmTypeInfo::canonical_element_type() const {
-  return canonical_element_type_;
+uint32_t WasmTypeInfo::element_type_or_tagged_field_mask() const {
+  return element_type_or_tagged_field_mask_;
 }
-void WasmTypeInfo::set_canonical_element_type(uint32_t value) {
-  canonical_element_type_ = value;
+void WasmTypeInfo::set_element_type_or_tagged_field_mask(uint32_t value) {
+  element_type_or_tagged_field_mask_ = value;
 }
 
 int WasmTypeInfo::supertypes_length() const {
@@ -994,7 +1002,14 @@ wasm::CanonicalTypeIndex WasmTypeInfo::type_index() const {
 }
 
 wasm::CanonicalValueType WasmTypeInfo::element_type() const {
-  return wasm::CanonicalValueType::FromRawBitField(canonical_element_type());
+  DCHECK_EQ(type().ref_type_kind(), wasm::RefTypeKind::kArray);
+  return wasm::CanonicalValueType::FromRawBitField(
+      element_type_or_tagged_field_mask());
+}
+
+uint32_t WasmTypeInfo::struct_tagged_field_mask() const {
+  DCHECK_EQ(type().ref_type_kind(), wasm::RefTypeKind::kStruct);
+  return element_type_or_tagged_field_mask();
 }
 
 // WasmContinuationObject
@@ -1309,8 +1324,34 @@ int WasmStruct::DecodeInstanceSizeFromMap(Tagged<Map> map) {
          (map->WasmByte1() << kObjectAlignmentBits);
 }
 
+// static
+int WasmStruct::MapInstanceSize(int instance_size) {
+  DCHECK_GT(instance_size, 0);
+  DCHECK(IsAligned(instance_size, kTaggedSize));
+  return instance_size <= JSObject::kMaxInstanceSize ? instance_size
+                                                     : kVariableSizeSentinel;
+}
+
 int WasmStruct::GcSafeSize(Tagged<Map> map) {
+  int instance_size = map->instance_size();
+  if (V8_LIKELY(instance_size != kVariableSizeSentinel)) {
+    return instance_size;
+  }
   return DecodeInstanceSizeFromMap(map);
+}
+
+Tagged<WasmTypeInfo> WasmStruct::GcSafeTypeInfo(Tagged<Map> map) {
+  DCHECK(map->instance_type() == WASM_STRUCT_TYPE ||
+         map->instance_type() == WASM_CUSTOM_MAP_TYPE);
+  Tagged<HeapObject> raw = Cast<HeapObject>(map->constructor_or_back_pointer());
+  // The {WasmTypeInfo} might be in the middle of being moved, which is why we
+  // can't read its map for a checked cast. But we can rely on its primitive
+  // fields being intact in the old location.
+  return UncheckedCast<WasmTypeInfo>(raw);
+}
+
+uint32_t WasmStruct::GcSafeTaggedFieldMask(Tagged<Map> map) {
+  return GcSafeTypeInfo(map)->struct_tagged_field_mask();
 }
 
 Address WasmStruct::RawFieldAddress(int raw_offset) {
@@ -1321,13 +1362,6 @@ Address WasmStruct::RawFieldAddress(int raw_offset) {
 // TODO(jkummerow): Stop shadowing {HeapObject::RawField} maybe?
 ObjectSlot WasmStruct::RawField(int raw_offset) {
   return ObjectSlot(RawFieldAddress(raw_offset));
-}
-
-void WasmStruct::SetTaggedFieldValue(int raw_offset, Tagged<Object> value,
-                                     WriteBarrierMode mode) {
-  int offset = WasmStruct::kHeaderSize + raw_offset;
-  TaggedField<Object>::store(Tagged<WasmStruct>(this), offset, value);
-  CONDITIONAL_WRITE_BARRIER(Tagged<HeapObject>(this), offset, value, mode);
 }
 
 Tagged<Map> WasmStruct::described_rtt() const {

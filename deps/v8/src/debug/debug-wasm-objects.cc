@@ -71,7 +71,7 @@ constexpr int kNumDebugMaps = kWasmValueMapIndex + 1;
 
 DirectHandle<FixedArray> GetOrCreateDebugMaps(Isolate* isolate) {
   DirectHandle<FixedArray> maps = isolate->wasm_debug_maps();
-  if (maps->ulength().value() == 0) {
+  if (maps->length().value() == 0) {
     maps = isolate->factory()->NewFixedArrayWithHoles(kNumDebugMaps);
     isolate->native_context()->set_wasm_debug_maps(*maps);
   }
@@ -89,7 +89,7 @@ DirectHandle<Map> GetOrCreateDebugProxyMap(
     v8::Local<v8::FunctionTemplate> (*create_template_fn)(v8::Isolate*),
     bool make_non_extensible = true) {
   auto maps = GetOrCreateDebugMaps(isolate);
-  CHECK_LE(static_cast<uint32_t>(kNumProxies), maps->ulength().value());
+  CHECK_LE(static_cast<uint32_t>(kNumProxies), maps->length().value());
   if (!maps->is_the_hole(isolate, id)) {
     return direct_handle(Cast<Map>(maps->get(id)), isolate);
   }
@@ -301,7 +301,7 @@ struct NamedDebugProxy : IndexedDebugProxy<T, id, Provider> {
     auto isolate = T::GetIsolate(info);
     auto table = GetNameTable(T::GetHolder(info), isolate);
     auto names = NameDictionary::IterationIndices(isolate, table);
-    uint32_t names_len = names->ulength().value();
+    const uint32_t names_len = names->length().value();
     for (uint32_t i = 0; i < names_len; ++i) {
       InternalIndex entry(Smi::ToInt(names->get(i)));
       names->set(i, table->NameAt(entry));
@@ -380,7 +380,7 @@ struct MemoriesProxy : NamedDebugProxy<MemoriesProxy, kMemoriesProxy> {
 
   static uint32_t Count(Isolate* isolate,
                         DirectHandle<WasmInstanceObject> instance) {
-    return instance->trusted_data(isolate)->memory_objects()->ulength().value();
+    return instance->trusted_data(isolate)->memory_objects()->length().value();
   }
 
   static DirectHandle<Object> Get(Isolate* isolate,
@@ -408,7 +408,7 @@ struct TablesProxy : NamedDebugProxy<TablesProxy, kTablesProxy> {
 
   static uint32_t Count(Isolate* isolate,
                         DirectHandle<WasmInstanceObject> instance) {
-    return instance->trusted_data(isolate)->tables()->ulength().value();
+    return instance->trusted_data(isolate)->tables()->length().value();
   }
 
   static DirectHandle<Object> Get(Isolate* isolate,
@@ -453,7 +453,7 @@ struct LocalsProxy : NamedDebugProxy<LocalsProxy, kLocalsProxy, FixedArray> {
   }
 
   static uint32_t Count(Isolate* isolate, DirectHandle<FixedArray> values) {
-    uint32_t len = values->ulength().value();
+    const uint32_t len = values->length().value();
     DCHECK_GE(len, 2);
     return len - 2;
   }
@@ -498,7 +498,7 @@ struct StackProxy : IndexedDebugProxy<StackProxy, kStackProxy, FixedArray> {
   }
 
   static uint32_t Count(Isolate* isolate, DirectHandle<FixedArray> values) {
-    return values->ulength().value();
+    return values->length().value();
   }
 
   static DirectHandle<Object> Get(Isolate* isolate,
@@ -917,6 +917,7 @@ DirectHandle<WasmValueObject> WasmValueObject::New(Isolate* isolate,
   }
   DirectHandle<Map> value_map(Cast<Map>(maps->get(kWasmValueMapIndex)),
                               isolate);
+  DCHECK(Is<JSAny>(*value));
   auto object =
       Cast<WasmValueObject>(isolate->factory()->NewJSObjectFromMap(value_map));
   object->set_type(*type);
@@ -1054,19 +1055,18 @@ DirectHandle<WasmValueObject> WasmValueObject::New(
     case wasm::kRefNull:
     case wasm::kRef: {
       DirectHandle<Object> ref = value.to_ref();
+      if (IsWasmNull(*ref)) {
+        v = isolate->factory()->null_value();
+        t = GetRefTypeName(isolate, value.type());
+        break;
+      }
 #ifdef V8_IS_TSAN
       if (IsHeapObject(*ref) &&
           HeapLayout::InWritableSharedSpace(Cast<HeapObject>(*ref))) {
         TSAN_ACQUIRE(Cast<HeapObject>(*ref).address());
       }
 #endif
-      if (value.type().is_reference_to(wasm::GenericKind::kExn)) {
-        t = isolate->factory()->InternalizeString("exnref");
-        v = ref;
-      } else if (IsWasmNull(*ref)) {
-        v = isolate->factory()->null_value();
-        t = GetRefTypeName(isolate, value.type());
-      } else if (IsWasmStruct(*ref)) {
+      if (IsWasmStruct(*ref)) {
         Tagged<WasmTypeInfo> type_info =
             Cast<HeapObject>(*ref)->map()->wasm_type_info();
         t = GetRefTypeName(isolate, type_info->type());
@@ -1089,7 +1089,8 @@ DirectHandle<WasmValueObject> WasmValueObject::New(
       } else if (IsJSFunction(*ref) || IsSmi(*ref) || IsNull(*ref) ||
                  IsString(*ref) ||
                  value.type().is_reference_to(wasm::GenericKind::kExtern) ||
-                 value.type().is_reference_to(wasm::GenericKind::kAny)) {
+                 value.type().is_reference_to(wasm::GenericKind::kAny) ||
+                 value.type().is_reference_to(wasm::GenericKind::kExn)) {
         t = GetRefTypeName(isolate, value.type());
         v = ref;
       } else {

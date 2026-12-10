@@ -21,6 +21,7 @@
 #include "src/compiler/feedback-source.h"
 #include "src/compiler/frame.h"
 #include "src/compiler/opcodes.h"
+#include "src/utils/bit-vector.h"
 #include "src/zone/zone-allocator.h"
 
 namespace v8 {
@@ -893,8 +894,36 @@ class V8_EXPORT_PRIVATE MoveOperands final
   void SetPending() { destination_ = InstructionOperand(); }
 
   // A move is redundant if it's been eliminated or if its source and
-  // destination are the same.
-  bool IsRedundant() const {
+  // destination are the same, except for narrowing stack self-moves.
+  static bool IsRedundant(const InstructionOperand& source,
+                          const InstructionOperand& destination) {
+    DCHECK_IMPLIES(source.IsInvalid(), destination.IsInvalid());
+    DCHECK_IMPLIES(!destination.IsInvalid(), !destination.IsConstant());
+    if (source.IsInvalid()) return true;
+    if (!source.EqualsCanonicalized(destination)) return false;
+    // A narrowing stack self-move (e.g., [fp_stack:7|s128] = [fp_stack:7|s256])
+    // shrinks the live stack slot range at the same anchor index (on x64, an
+    // elided lane-0 ExtractF128 aliases a Simd128 value to a Simd256 virtual
+    // register, and AllocateFixed narrows fixed stack slots back to Simd128).
+    // Keep it non-redundant until GapResolver so MoveOptimizer narrows any
+    // preceding wide spill instead of eliminating it when dead upper slots are
+    // overwritten, and RegisterAllocatorVerifier narrows the tracked slot width
+    // before upper slots are dropped.
+    if (V8_UNLIKELY(!source.Equals(destination) && source.IsAnyStackSlot())) {
+      int src_slots = LocationOperand::cast(source).NumStackSlots();
+      int dst_slots = LocationOperand::cast(destination).NumStackSlots();
+      DCHECK_GE(src_slots, dst_slots);
+      return src_slots == dst_slots;
+    }
+    return true;
+  }
+
+  bool IsRedundant() const { return IsRedundant(source_, destination_); }
+
+  // A move is redundant for codegen if it has been eliminated or if its source
+  // and destination share the same canonical location (including narrowing
+  // stack self-moves, which preserve the lower slots in place).
+  bool IsRedundantForCodegen() const {
     DCHECK_IMPLIES(!destination_.IsInvalid(), !destination_.IsConstant());
     return IsEliminated() || source_.EqualsCanonicalized(destination_);
   }
@@ -938,7 +967,8 @@ class V8_EXPORT_PRIVATE ParallelMove final
   MoveOperands* AddMove(const InstructionOperand& from,
                         const InstructionOperand& to,
                         Zone* operand_allocation_zone) {
-    if (from.EqualsCanonicalized(to)) return nullptr;
+    DCHECK(!from.IsInvalid() && !to.IsInvalid());
+    if (MoveOperands::IsRedundant(from, to)) return nullptr;
     MoveOperands* move = operand_allocation_zone->New<MoveOperands>(from, to);
     if (empty()) reserve(4);
     push_back(move);
@@ -960,36 +990,6 @@ class V8_EXPORT_PRIVATE ParallelMove final
 };
 
 std::ostream& operator<<(std::ostream&, const ParallelMove&);
-
-// TODOC(dmercadier): what is a ReferenceMap exactly, what does it contain,
-// when is it created, and what is it used for?
-class ReferenceMap final : public ZoneObject {
- public:
-  explicit ReferenceMap(Zone* zone)
-      : reference_operands_(zone), instruction_position_(-1) {}
-
-  const ZoneVector<InstructionOperand>& reference_operands() const {
-    return reference_operands_;
-  }
-  int instruction_position() const { return instruction_position_; }
-
-  void set_instruction_position(int pos) {
-#ifndef BUILTIN_BLOCK_POSITION
-    DCHECK_EQ(-1, instruction_position_);
-#endif
-    instruction_position_ = pos;
-  }
-
-  void RecordReference(const AllocatedOperand& op);
-
- private:
-  friend std::ostream& operator<<(std::ostream&, const ReferenceMap&);
-
-  ZoneVector<InstructionOperand> reference_operands_;
-  int instruction_position_;
-};
-
-std::ostream& operator<<(std::ostream&, const ReferenceMap&);
 
 class InstructionBlock;
 
@@ -1080,24 +1080,31 @@ class V8_EXPORT_PRIVATE Instruction final {
     return this;
   }
   bool IsCall() const { return IsCallField::decode(bit_field_); }
-  bool NeedsReferenceMap() const { return IsCall(); }
-  bool HasReferenceMap() const { return reference_map_ != nullptr; }
 
   bool ClobbersRegisters() const { return IsCall(); }
   bool ClobbersTemps() const { return IsCall(); }
   bool ClobbersDoubleRegisters() const { return IsCall(); }
-  ReferenceMap* reference_map() const { return reference_map_; }
 
-  void set_reference_map(ReferenceMap* map) {
-    DCHECK(NeedsReferenceMap());
-    DCHECK(!reference_map_);
-    reference_map_ = map;
+  // Spill-slot indices (`>= Frame::GetFixedSlotCount()`) holding live tagged or
+  // compressed references across this call's safepoint, or `nullptr` if none.
+  const GrowableBitVector* tagged_slots() const {
+    DCHECK(IsCall());
+    return tagged_slots_;
+  }
+
+  void RecordTaggedSlot(int slot_index, Zone* zone) {
+    DCHECK(IsCall());
+    DCHECK_GE(slot_index, 0);
+    if (tagged_slots_ == nullptr) {
+      tagged_slots_ = zone->New<GrowableBitVector>();
+    }
+    tagged_slots_->Add(slot_index, zone);
   }
 
   void OverwriteWithNop() {
     opcode_ = ArchOpcodeField::encode(kArchNop);
     bit_field_ = 0;
-    reference_map_ = nullptr;
+    tagged_slots_ = nullptr;
   }
 
   bool IsNop() const { return arch_opcode() == kArchNop; }
@@ -1237,7 +1244,7 @@ class V8_EXPORT_PRIVATE Instruction final {
   InstructionCode opcode_;
   uint32_t bit_field_;
   ParallelMove* parallel_moves_[2];
-  ReferenceMap* reference_map_;
+  GrowableBitVector* tagged_slots_;
   InstructionBlock* block_;
   InstructionOperand operands_[1];
 };
@@ -1302,7 +1309,7 @@ class V8_EXPORT_PRIVATE Constant final {
   explicit Constant(int32_t v);
   explicit Constant(int64_t v) : type_(kInt64), value_(v) {}
   explicit Constant(float v)
-      : type_(kFloat32), value_(base::bit_cast<int32_t>(v)) {}
+      : type_(kFloat32), value_(base::bit_cast<uint32_t>(v)) {}
   explicit Constant(Float32 v) : type_(kFloat32), value_(v.get_bits()) {}
   explicit Constant(double v)
       : type_(kFloat64), value_(base::bit_cast<int64_t>(v)) {}
@@ -1377,6 +1384,8 @@ class V8_EXPORT_PRIVATE Constant final {
 
   IndirectHandle<HeapObject> ToHeapObject() const;
   IndirectHandle<Code> ToCode() const;
+
+  bool operator==(const Constant&) const = default;
 
  private:
   Type type_;
@@ -1913,7 +1922,6 @@ std::ostream& operator<<(std::ostream&, const PrintableInstructionBlock&);
 
 using ConstantMap = ZoneUnorderedMap</* virtual register */ int, Constant>;
 using Instructions = ZoneVector<Instruction*>;
-using ReferenceMaps = ZoneVector<ReferenceMap*>;
 using InstructionBlocks = ZoneVector<InstructionBlock*>;
 
 // Represents architecture-specific generated code before, during, and after
@@ -1989,6 +1997,20 @@ class V8_EXPORT_PRIVATE InstructionSequence final
     return (representation_mask() & kSimd128RepMask) != 0;
   }
 
+  bool HasSimd256VirtualRegisters() const {
+    constexpr int kSimd256RepMask =
+        RepresentationBit(MachineRepresentation::kSimd256);
+    return (representation_mask() & kSimd256RepMask) != 0;
+  }
+
+  // Records 256-bit YMM register usage for instructions that touch scratch YMM
+  // registers without allocating a kSimd256 virtual register (e.g. emulated
+  // x64 F16x8 ops).
+  void MarkUsesSimd256Registers() { uses_simd256_registers_ = true; }
+  bool UsesSimd256Registers() const {
+    return HasSimd256VirtualRegisters() || uses_simd256_registers_;
+  }
+
   Instruction* GetBlockStart(RpoNumber rpo) const;
 
   using const_iterator = Instructions::const_iterator;
@@ -2006,7 +2028,6 @@ class V8_EXPORT_PRIVATE InstructionSequence final
   }
 
   Isolate* isolate() const { return isolate_; }
-  const ReferenceMaps* reference_maps() const { return &reference_maps_; }
   Zone* zone() const { return zone_; }
 
   // Used by the instruction selector while adding instructions.
@@ -2021,6 +2042,9 @@ class V8_EXPORT_PRIVATE InstructionSequence final
     DCHECK(virtual_register >= 0 && virtual_register < next_virtual_register_);
     DCHECK(constants_.find(virtual_register) == constants_.end());
     constants_.emplace(virtual_register, constant);
+  }
+  bool IsConstant(int virtual_register) const {
+    return constants_.find(virtual_register) != constants_.end();
   }
   Constant GetConstant(int virtual_register) const {
     auto it = constants_.find(virtual_register);
@@ -2165,10 +2189,6 @@ class V8_EXPORT_PRIVATE InstructionSequence final
         CHECK(instr);
         CHECK(cur_end < static_cast<int>(instructions_.size()));
         instructions_.at(cur_end) = instr;
-        ReferenceMap* ref_map = instr->reference_map();
-        if (ref_map) {
-          ref_map->set_instruction_position(cur_end);
-        }
       }
       cur_block->set_code_start(cur_start);
       cur_block->set_code_end(cur_end);
@@ -2245,9 +2265,9 @@ class V8_EXPORT_PRIVATE InstructionSequence final
   Instructions instruction_permutation_;
 #endif
   int next_virtual_register_;
-  ReferenceMaps reference_maps_;
   ZoneVector<MachineRepresentation> representations_;
   int representation_mask_;
+  bool uses_simd256_registers_ = false;
   DeoptimizationVector deoptimization_entries_;
 
   // Used at construction time

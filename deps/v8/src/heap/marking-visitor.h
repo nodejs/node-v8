@@ -12,7 +12,6 @@
 #include "src/heap/marking-state.h"
 #include "src/heap/marking-worklist.h"
 #include "src/heap/marking.h"
-#include "src/heap/pretenuring-handler.h"
 #include "src/heap/spaces.h"
 #include "src/heap/weak-object-worklists.h"
 
@@ -94,8 +93,6 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
                                       MaybeObjectSize);
   V8_INLINE size_t VisitJSWeakRef(Tagged<Map> map, Tagged<JSWeakRef> object,
                                   MaybeObjectSize);
-  V8_INLINE size_t VisitMap(Tagged<Map> map, Tagged<Map> object,
-                            MaybeObjectSize);
   V8_INLINE size_t VisitSharedFunctionInfo(Tagged<Map> map,
                                            Tagged<SharedFunctionInfo> object,
                                            MaybeObjectSize);
@@ -107,7 +104,10 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
 
   // ObjectVisitor overrides.
   void VisitMapPointer(Tagged<HeapObject> host) final {
-    Tagged<Map> map = host->map();
+    VisitMapPointerWithMap(host, host->map());
+  }
+  V8_INLINE void VisitMapPointerWithMap(Tagged<HeapObject> host,
+                                        Tagged<Map> map) {
     ProcessStrongHeapObject(host, host->map_slot(), map);
   }
   V8_INLINE void VisitPointer(Tagged<HeapObject> host, ObjectSlot p) final {
@@ -133,11 +133,14 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
                                       RelocInfo* rinfo) final;
   V8_INLINE void VisitCodeTarget(Tagged<InstructionStream> host,
                                  RelocInfo* rinfo) final;
-  void VisitCustomWeakPointers(Tagged<HeapObject> host, ObjectSlot start,
-                               ObjectSlot end) final {
+  V8_INLINE void VisitCustomWeakPointers(Tagged<HeapObject> host,
+                                         ObjectSlot start,
+                                         ObjectSlot end) final {
     // Weak list pointers should be ignored during marking. The lists are
     // reconstructed after GC.
   }
+  V8_INLINE void VisitCustomWeakPointer(Tagged<HeapObject> host,
+                                        ObjectSlot p) final {}
 
   V8_INLINE void VisitExternalPointer(Tagged<HeapObject> host,
                                       ExternalPointerSlot slot) override;
@@ -199,6 +202,10 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
   using ConcurrentHeapVisitor<ConcreteVisitor>::concrete_visitor;
 
   template <typename THeapObjectSlot>
+  V8_INLINE void ProcessStrongHeapObjectImpl(Tagged<HeapObject> host,
+                                             THeapObjectSlot slot,
+                                             Tagged<HeapObject> heap_object);
+  template <typename THeapObjectSlot>
   void ProcessStrongHeapObject(Tagged<HeapObject> host, THeapObjectSlot slot,
                                Tagged<HeapObject> heap_object);
   template <typename THeapObjectSlot>
@@ -206,13 +213,12 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
                              Tagged<HeapObject> heap_object);
 
   template <typename TSlot>
-  V8_INLINE void VisitPointersImpl(Tagged<HeapObject> host, TSlot start,
-                                   TSlot end);
+  void VisitPointersImpl(Tagged<HeapObject> host, TSlot start, TSlot end);
 
   template <typename TSlot>
   V8_INLINE void VisitStrongPointerImpl(Tagged<HeapObject> host, TSlot slot);
 
-  V8_INLINE size_t
+  V8_NOINLINE size_t
   VisitFixedArrayWithProgressTracker(Tagged<Map> map, Tagged<FixedArray> object,
                                      MarkingProgressTracker& progress_tracker);
 
@@ -268,7 +274,7 @@ class FullMarkingVisitorBase : public MarkingVisitorBase<ConcreteVisitor> {
   V8_INLINE void AddWeakReferenceForReferenceSummarizer(
       Tagged<HeapObject> host, Tagged<HeapObject> obj) {}
 
-  constexpr bool CanUpdateValuesInHeap() { return true; }
+  static constexpr bool CanUpdateValuesInHeap() { return true; }
 
   MarkingState* marking_state() const { return marking_state_; }
 

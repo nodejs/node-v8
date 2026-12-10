@@ -32,7 +32,6 @@
 #include "src/objects/instance-type.h"
 #include "src/objects/js-function-inl.h"
 #include "src/objects/js-objects.h"
-#include "src/objects/js-shared-array.h"
 #include "src/objects/shared-function-info-inl.h"
 #include "src/objects/struct.h"
 #include "src/regexp/regexp.h"
@@ -109,6 +108,21 @@ const char* JSIteratorZipHelperModeToString(JSIteratorZipHelperMode mode) {
 
 std::ostream& operator<<(std::ostream& os, JSIteratorZipHelperMode mode) {
   return os << JSIteratorZipHelperModeToString(mode);
+}
+
+const char* JSIteratorWindowsHelperModeToString(
+    JSIteratorWindowsHelperMode mode) {
+  switch (mode) {
+    case JSIteratorWindowsHelperMode::kOnlyFull:
+      return "ONLY_FULL";
+    case JSIteratorWindowsHelperMode::kAllowPartial:
+      return "ALLOW_PARTIAL";
+  }
+  UNREACHABLE();
+}
+
+std::ostream& operator<<(std::ostream& os, JSIteratorWindowsHelperMode mode) {
+  return os << JSIteratorWindowsHelperModeToString(mode);
 }
 
 void Print(Tagged<Object> obj) {
@@ -491,10 +505,6 @@ void HeapObject::HeapObjectPrint(std::ostream& os) {
     case UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case SHARED_SEQ_TWO_BYTE_STRING_TYPE:
     case SHARED_SEQ_ONE_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_ONE_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case JS_LAST_DUMMY_API_OBJECT_TYPE:
       // TODO(all): Handle these types too.
       os << "UNKNOWN TYPE " << map()->instance_type();
@@ -504,7 +514,7 @@ void HeapObject::HeapObjectPrint(std::ostream& os) {
 
 template <typename T>
 void PrintByteArrayElements(std::ostream& os, const T* array) {
-  uint32_t length = array->ulength().value();
+  const uint32_t length = array->length().value();
   uint32_t i = 0;
   while (i < length) {
     os << "   0x" << std::setfill('0') << std::setw(4) << std::hex << i
@@ -707,14 +717,15 @@ void PrintTypedArrayElements(std::ostream& os, const ElementType* data_ptr,
 template <typename T>
 void PrintFixedArrayElements(std::ostream& os, Tagged<T> array,
                              uint32_t capacity,
-                             Tagged<Object> (*get)(Tagged<T>, uint32_t)) {
+                             Tagged<Object> (*get)(Tagged<T>, uint32_t),
+                             uint32_t start_index = 0) {
   // Print in array notation for non-sparse arrays.
-  if (capacity == 0) return;
-  Tagged<Object> previous_value = get(array, 0);
+  if (start_index >= capacity) return;
+  Tagged<Object> previous_value = get(array, start_index);
   Tagged<Object> value;
-  uint32_t previous_index = 0;
+  uint32_t previous_index = start_index;
   uint32_t i;
-  for (i = 1; i <= capacity; i++) {
+  for (i = start_index + 1; i <= capacity; i++) {
     if (i < capacity) value = get(array, i);
     if (previous_value == value && i != capacity) {
       continue;
@@ -755,7 +766,7 @@ void PrintSloppyArgumentElements(std::ostream& os, ElementsKind kind,
   os << "\n    0: context: " << Brief(elements->context())
      << "\n    1: arguments_store: " << Brief(arguments_store)
      << "\n    parameter to context slot map:";
-  uint32_t elements_len = elements->ulength().value();
+  const uint32_t elements_len = elements->length().value();
   for (uint32_t i = 0; i < elements_len; i++) {
     Tagged<Object> mapped_entry = elements->mapped_entries(i, kRelaxedLoad);
     os << "\n    " << i << ": param(" << i << "): " << Brief(mapped_entry);
@@ -765,7 +776,7 @@ void PrintSloppyArgumentElements(std::ostream& os, ElementsKind kind,
       os << " in the context";
     }
   }
-  uint32_t arg_elements_len = arguments_store->ulength().value();
+  const uint32_t arg_elements_len = arguments_store->length().value();
   if (arg_elements_len == 0) return;
   os << "\n }"
      << "\n - arguments_store: " << Brief(arguments_store) << " "
@@ -803,10 +814,10 @@ void JSObject::PrintElements(std::ostream& os) {
 
   if (IsFixedArrayExact(elements())) {
     auto array = Cast<FixedArray>(elements());
-    PrintFixedArrayElements(os, array, array->ulength().value());
+    PrintFixedArrayElements(os, array, array->length().value());
   } else if (IsFixedDoubleArray(elements())) {
     DoPrintElements<FixedDoubleArray>(os, elements(),
-                                      elements()->ulength().value());
+                                      elements()->length().value());
   } else if (IsTypedArrayOrRabGsabTypedArrayElementsKind(
                  map()->elements_kind())) {
     // elements() is a ByteArray, and we need to look at the map to figure out
@@ -890,8 +901,9 @@ void JSObjectPrintBody(std::ostream& os, Tagged<JSObject> obj,
   os << "}\n";
 
   if (print_elements) {
-    size_t length = IsJSTypedArray(obj) ? Cast<JSTypedArray>(obj)->GetLength()
-                                        : obj->elements()->ulength().value();
+    const size_t length = IsJSTypedArray(obj)
+                              ? Cast<JSTypedArray>(obj)->GetLength()
+                              : obj->elements()->length().value();
     if (length > 0) obj->PrintElements(os);
   }
   int embedder_fields = obj->GetEmbedderFieldCount();
@@ -948,12 +960,7 @@ void JSGeneratorObject::JSGeneratorObjectPrint(std::ostream& os) {
   os << "\n - function: " << Brief(function());
   os << "\n - context: " << Brief(context());
   os << "\n - receiver: " << Brief(receiver());
-  if (is_executing() || is_closed()) {
-    os << "\n - input: " << Brief(input_or_debug_pos());
-  } else {
-    DCHECK(is_suspended());
-    os << "\n - debug pos: " << Brief(input_or_debug_pos());
-  }
+  os << "\n - input: " << Brief(input());
   const char* mode = "(invalid)";
   switch (static_cast<ResumeMode>(resume_mode())) {
     case kNext:
@@ -983,29 +990,35 @@ void JSGeneratorObject::JSGeneratorObjectPrint(std::ostream& os) {
   if (is_suspended()) {
     DisallowGarbageCollection no_gc;
     Tagged<SharedFunctionInfo> fun_info = function()->shared();
-    if (fun_info->HasSourceCode()) {
-      Tagged<Script> script = Cast<Script>(fun_info->script());
-      Tagged<String> script_name = IsString(script->name())
-                                       ? Cast<String>(script->name())
-                                       : GetReadOnlyRoots().empty_string();
-
-      os << "\n - source position: ";
-      // Can't collect source positions here if not available as that would
-      // allocate memory.
-      Isolate* isolate = Isolate::Current();
-      if (fun_info->HasBytecodeArray() &&
-          fun_info->GetBytecodeArray(isolate)->HasSourcePositionTable()) {
-        os << source_position();
-        os << " (";
-        script_name->PrintUC16(os);
-        Script::PositionInfo info;
-        script->GetPositionInfo(source_position(), &info);
-        os << ", line " << info.line + 1;
-        os << ", column " << info.column + 1;
-      } else {
-        os << kUnavailableString;
+    Isolate* isolate = Isolate::Current();
+    if (fun_info->HasBytecodeArray()) {
+      Tagged<BytecodeArray> bytecode = fun_info->GetBytecodeArray(isolate);
+      int offset = code_offset(bytecode);
+      os << "\n - code offset: " << offset;
+      if (fun_info->HasSourceCode()) {
+        Tagged<Script> script = Cast<Script>(fun_info->script());
+        Tagged<String> script_name = IsString(script->name())
+                                         ? Cast<String>(script->name())
+                                         : GetReadOnlyRoots().empty_string();
+        // Can't collect source positions here if not available as that would
+        // allocate memory.
+        os << "\n - source position: ";
+        if (bytecode->HasSourcePositionTable()) {
+          int pos = bytecode->SourcePosition(offset);
+          os << pos;
+          os << " (";
+          script_name->PrintUC16(os);
+          Script::PositionInfo info;
+          script->GetPositionInfo(pos, &info);
+          os << ", line " << info.line + 1;
+          os << ", column " << info.column + 1;
+          os << ")";
+        } else {
+          os << kUnavailableString;
+        }
       }
-      os << ")";
+    } else if (fun_info->HasSourceCode()) {
+      os << "\n - source position: " << kUnavailableString;
     }
   }
   os << "\n - register file: " << Brief(parameters_and_registers());
@@ -1145,7 +1158,7 @@ void EnumCache::EnumCachePrint(std::ostream& os) {
 void DescriptorArray::DescriptorArrayPrint(std::ostream& os) {
   PrintHeader(os, "DescriptorArray");
   os << "\n - enum_cache: ";
-  uint32_t keys_len = enum_cache()->keys()->ulength().value();
+  const uint32_t keys_len = enum_cache()->keys()->length().value();
   if (keys_len == 0) {
     os << "empty";
   } else {
@@ -1174,7 +1187,7 @@ namespace {
 template <typename T>
 void PrintFixedArrayWithHeader(std::ostream& os, T* array, const char* type) {
   array->PrintHeader(os, type);
-  uint32_t length = array->ulength().value();
+  const uint32_t length = array->length().value();
   os << "\n - length: " << length;
   PrintFixedArrayElements(os, Tagged(array), length);
   os << "\n";
@@ -1183,7 +1196,7 @@ void PrintFixedArrayWithHeader(std::ostream& os, T* array, const char* type) {
 template <typename T>
 void PrintWeakArrayElements(std::ostream& os, T* array, uint32_t array_len) {
   // Print in array notation for non-sparse arrays.
-  DCHECK_EQ(array->ulength().value(), array_len);
+  DCHECK_EQ(array->length().value(), array_len);
   Tagged<MaybeObject> previous_value =
       array_len > 0 ? array->get(0) : Tagged<MaybeObject>(kNullAddress);
   Tagged<MaybeObject> value;
@@ -1261,18 +1274,6 @@ void RegExpBoilerplateDescription::RegExpBoilerplateDescriptionPrint(
   os << "\n";
 }
 
-void EmbedderDataArray::EmbedderDataArrayPrint(std::ostream& os) {
-  PrintHeader(os, "EmbedderDataArray");
-  os << "\n - length: " << length();
-  EmbedderDataSlot start(this, 0);
-  EmbedderDataSlot end(this, length());
-  for (EmbedderDataSlot slot = start; slot < end; ++slot) {
-    os << "\n    ";
-    PrintEmbedderData(Isolate::Current(), os, slot);
-  }
-  os << "\n";
-}
-
 void FixedArray::FixedArrayPrint(std::ostream& os) {
   PrintFixedArrayWithHeader(os, this, "FixedArray");
 }
@@ -1287,7 +1288,7 @@ void ProtectedFixedArray::ProtectedFixedArrayPrint(std::ostream& os) {
 
 void ArrayList::ArrayListPrint(std::ostream& os) {
   PrintHeader(os, "ArrayList");
-  const uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   const uint32_t cap = capacity().value();
   os << "\n - capacity: " << cap;
   os << "\n - length: " << len;
@@ -1330,7 +1331,7 @@ void RegExpMatchInfo::RegExpMatchInfoPrint(std::ostream& os) {
 
 void SloppyArgumentsElements::SloppyArgumentsElementsPrint(std::ostream& os) {
   PrintHeader(os, "SloppyArgumentsElements");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   os << "\n - context: " << Brief(context());
   os << "\n - arguments: " << Brief(arguments());
@@ -1575,11 +1576,33 @@ void Context::PrintContextWithHeader(std::ostream& os, const char* type) {
   }
   os << "\n - length: " << length();
   os << "\n - elements:";
-  PrintFixedArrayElements<Context>(
-      os, this, static_cast<uint32_t>(length()),
-      [](Tagged<Context> xs, uint32_t i) {
-        return Cast<Object>(xs->get(i, kRelaxedLoad));
-      });
+  auto get_element = [](Tagged<Context> xs, uint32_t i) -> Tagged<Object> {
+    return Cast<Object>(xs->get(i, kRelaxedLoad));
+  };
+  if (Is<NativeContext>(this)) {
+    PrintFixedArrayElements<Context>(os, this, FIRST_EMBEDDER_DATA_INDEX,
+                                     get_element);
+    for (int i = 0; i < V8_EMBEDDER_DATA_ARRAY_SIZE; i++) {
+      os << "\n";
+      std::stringstream ss;
+      int slot_index =
+          FIRST_EMBEDDER_DATA_INDEX + i * kEmbedderDataSlotSizeInTaggedSlots;
+      if (kEmbedderDataSlotSizeInTaggedSlots > 1) {
+        ss << slot_index << '-'
+           << (slot_index + kEmbedderDataSlotSizeInTaggedSlots - 1);
+      } else {
+        ss << slot_index;
+      }
+      os << std::setw(12) << ss.str() << ": ";
+      PrintEmbedderData(Isolate::Current(), os,
+                        EmbedderDataSlot(Cast<NativeContext>(this), i));
+    }
+    PrintFixedArrayElements<Context>(os, this, static_cast<uint32_t>(length()),
+                                     get_element, LAST_EMBEDDER_DATA_INDEX + 1);
+  } else {
+    PrintFixedArrayElements<Context>(os, this, static_cast<uint32_t>(length()),
+                                     get_element);
+  }
   os << "\n";
 }
 
@@ -1866,7 +1889,7 @@ void PropertyArray::PropertyArrayPrint(std::ostream& os) {
 
 void FixedDoubleArray::FixedDoubleArrayPrint(std::ostream& os) {
   PrintHeader(os, "FixedDoubleArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   DoPrintElements<FixedDoubleArray>(os, this, len);
   os << "\n";
@@ -1874,7 +1897,7 @@ void FixedDoubleArray::FixedDoubleArrayPrint(std::ostream& os) {
 
 void WeakFixedArray::WeakFixedArrayPrint(std::ostream& os) {
   PrintHeader(os, "WeakFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1883,7 +1906,7 @@ void WeakFixedArray::WeakFixedArrayPrint(std::ostream& os) {
 void WeakHomomorphicFixedArray::WeakHomomorphicFixedArrayPrint(
     std::ostream& os) {
   PrintHeader(os, "WeakHomomorphicFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1891,7 +1914,7 @@ void WeakHomomorphicFixedArray::WeakHomomorphicFixedArrayPrint(
 
 void TrustedWeakFixedArray::TrustedWeakFixedArrayPrint(std::ostream& os) {
   PrintHeader(os, "TrustedWeakFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1899,7 +1922,7 @@ void TrustedWeakFixedArray::TrustedWeakFixedArrayPrint(std::ostream& os) {
 
 void ProtectedWeakFixedArray::ProtectedWeakFixedArrayPrint(std::ostream& os) {
   PrintHeader(os, "ProtectedWeakFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1907,7 +1930,7 @@ void ProtectedWeakFixedArray::ProtectedWeakFixedArrayPrint(std::ostream& os) {
 
 void WeakArrayList::WeakArrayListPrint(std::ostream& os) {
   PrintHeader(os, "WeakArrayList");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - capacity: " << capacity();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
@@ -2005,7 +2028,7 @@ void FeedbackMetadata::FeedbackMetadataPrint(std::ostream& os) {
 
 void ClosureFeedbackCellArray::ClosureFeedbackCellArrayPrint(std::ostream& os) {
   PrintHeader(os, "ClosureFeedbackCellArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   os << "\n - elements:";
   PrintFixedArrayElements<ClosureFeedbackCellArray>(os, this, len);
@@ -2125,7 +2148,7 @@ void FeedbackNexus::Print(std::ostream& os) {
         } else {
           array = Cast<WeakFixedArray>(feedback);
         }
-        uint32_t array_len = array->ulength().value();
+        const uint32_t array_len = array->length().value();
         for (uint32_t i = 0; i < array_len; i += 2) {
           os << "\n   " << Brief(array->get(i)) << ": ";
           if (!array->get(i + 1).IsCleared()) {
@@ -2180,7 +2203,7 @@ void FeedbackNexus::Print(std::ostream& os) {
         } else {
           array = Cast<WeakFixedArray>(feedback);
         }
-        uint32_t array_len = array->ulength().value();
+        const uint32_t array_len = array->length().value();
         for (uint32_t i = 0; i < array_len; i += 2) {
           os << "\n   " << Brief(array->get(i)) << ": ";
           if (!array->get(i + 1).IsCleared()) {
@@ -2408,22 +2431,6 @@ void JSFinalizationRegistry::JSFinalizationRegistryPrint(std::ostream& os) {
   JSObjectPrintBody(os, this);
 }
 
-void JSSharedArray::JSSharedArrayPrint(std::ostream& os) {
-  JSObjectPrintHeader(os, this, "JSSharedArray");
-  if (HeapLayout::InWritableSharedSpace(Tagged<HeapObject>(this))) {
-    os << " (shared)";
-  }
-  JSObjectPrintBody(os, this);
-}
-
-void JSSharedStruct::JSSharedStructPrint(std::ostream& os) {
-  JSObjectPrintHeader(os, this, "JSSharedStruct");
-  if (HeapLayout::InWritableSharedSpace(Tagged<HeapObject>(this))) {
-    os << " (shared)";
-  }
-  JSObjectPrintBody(os, this);
-}
-
 std::ostream& operator<<(std::ostream& os, DisposableStackState state) {
   switch (state) {
     case DisposableStackState::kPending:
@@ -2515,7 +2522,7 @@ void JSIteratorFlatMapHelper::JSIteratorFlatMapHelperPrint(std::ostream& os) {
 void JSIteratorConcatHelper::JSIteratorConcatHelperPrint(std::ostream& os) {
   JSIteratorHelperSimplePrintHeader(os, "JSIteratorConcatHelper");
   os << "\n - iterables: " << Brief(iterables()) << " {";
-  PrintFixedArrayElements(os, iterables(), iterables()->ulength().value());
+  PrintFixedArrayElements(os, iterables(), iterables()->length().value());
   os << "\n - current: " << current();
   JSObjectPrintBody(os, this);
 }
@@ -2537,6 +2544,22 @@ void JSIteratorZipHelper::JSIteratorZipHelperPrint(std::ostream& os) {
 void JSIteratorZipKeyedHelper::JSIteratorZipKeyedHelperPrint(std::ostream& os) {
   JSIteratorZipHelperPrintHeader(os, "JSIteratorZipKeyedHelper");
   os << "\n - keys: " << Brief(keys());
+  JSObjectPrintBody(os, this);
+}
+
+void JSIteratorChunksHelper::JSIteratorChunksHelperPrint(std::ostream& os) {
+  JSIteratorHelperSimplePrintHeader(os, "JSIteratorChunksHelper");
+  os << "\n - chunk_size: " << chunk_size();
+  JSObjectPrintBody(os, this);
+}
+
+void JSIteratorWindowsHelper::JSIteratorWindowsHelperPrint(std::ostream& os) {
+  JSIteratorHelperSimplePrintHeader(os, "JSIteratorWindowsHelper");
+  os << "\n - window_size: " << window_size();
+  os << "\n - mode: " << mode();
+  os << "\n - buffer: " << Brief(buffer());
+  os << "\n - element_count: " << element_count();
+  os << "\n - start_index: " << start_index();
   JSObjectPrintBody(os, this);
 }
 
@@ -2687,7 +2710,7 @@ void JSFunction::JSFunctionPrint(std::ostream& os) {
   // Print Builtin name for builtin functions
   Builtin builtin = code(isolate)->builtin_id();
   if (Builtins::IsBuiltinId(builtin)) {
-    os << "\n - builtin: " << isolate->builtins()->name(builtin);
+    os << "\n - builtin: " << Builtins::name(builtin);
   }
 
   os << "\n - formal_parameter_count: ";
@@ -2876,13 +2899,6 @@ void JSGlobalObject::JSGlobalObjectPrint(std::ostream& os) {
 void Cell::CellPrint(std::ostream& os) {
   PrintHeader(os, "Cell");
   os << "\n - maybe_value: " << Brief(maybe_value());
-  os << "\n";
-}
-
-void MegaDomHandler::MegaDomHandlerPrint(std::ostream& os) {
-  PrintHeader(os, "MegaDomHandler");
-  os << "\n - accessor: " << Brief(accessor());
-  os << "\n - context: " << Brief(context());
   os << "\n";
 }
 
@@ -3220,7 +3236,13 @@ void WasmExceptionTag::WasmExceptionTagPrint(std::ostream& os) {
 void WasmTypeInfo::WasmTypeInfoPrint(std::ostream& os) {
   PrintHeader(os, "WasmTypeInfo");
   os << "\n - canonical type: " << type().name();
-  os << "\n - element type: " << element_type().name();
+  DCHECK(type().is_ref());
+  if (type().ref_type_kind() == wasm::RefTypeKind::kArray) {
+    os << "\n - element type: " << element_type().name();
+  } else if (type().ref_type_kind() == wasm::RefTypeKind::kStruct) {
+    os << "\n - tagged field mask: 0x" << std::hex << struct_tagged_field_mask()
+       << std::dec;
+  }
   os << "\n - supertypes: ";
   for (int i = 0; i < supertypes_length(); i++) {
     os << "\n  - " << Brief(supertypes(i));
@@ -3482,7 +3504,7 @@ void WasmTrustedInstanceData::WasmTrustedInstanceDataPrint(std::ostream& os) {
   PRINT_WASM_INSTANCE_FIELD(tiering_budget_array, to_void_ptr);
   PRINT_WASM_INSTANCE_FIELD(memory_bases_and_sizes, Brief);
   PRINT_WASM_INSTANCE_FIELD(shared_memory_backing_stores, Brief);
-  PRINT_WASM_INSTANCE_FIELD(break_on_entry, static_cast<int>);
+  PRINT_WASM_INSTANCE_FIELD(break_on_entry, bool);
   os << "\n";
 
 #undef PRINT_OPTIONAL_WASM_INSTANCE_FIELD
@@ -3556,11 +3578,12 @@ void WasmImportData::WasmImportDataPrint(std::ostream& os) {
   PrintHeader(os, "WasmImportData");
   os << "\n - native_context: " << Brief(native_context());
   os << "\n - callable: " << Brief(callable());
-  os << "\n - importing_instance_data: ";
   if (has_importing_instance_data()) {
-    os << Brief(importing_instance_data());
+    os << "\n - importing_instance_data: " << Brief(importing_instance_data());
+  } else if (has_wrapper_handle()) {
+    os << "\n - wrapper_handle: " << Brief(wrapper_handle());
   } else {
-    os << "<empty>";
+    os << "\n - importing_instance_data: <empty>";
   }
   os << "\n - suspend: " << static_cast<int>(suspend());
   os << "\n - wrapper_budget: " << wrapper_budget()->value();
@@ -3598,6 +3621,7 @@ void WasmCapiFunctionData::WasmCapiFunctionDataPrint(std::ostream& os) {
   PrintHeader(os, "WasmCapiFunctionData");
   WasmFunctionDataPrint(os);
   os << "\n - embedder_data: " << Brief(embedder_data());
+  os << "\n - callback: " << AsHex::Address(callback());
   os << "\n";
 }
 
@@ -3810,18 +3834,8 @@ void StoreHandler::StoreHandlerPrint(std::ostream& os) {
 
 void AllocationSite::AllocationSitePrint(std::ostream& os) {
   PrintHeader(os, "AllocationSite");
-  if (this->HasWeakNext()) {
-    os << "\n - weak_next: "
-       << Brief(Cast<AllocationSiteWithWeakNext>(this)->weak_next());
-  }
   os << "\n - dependent code: " << Brief(dependent_code());
   os << "\n - nested site: " << Brief(nested_site());
-  os << "\n - memento found count: "
-     << Brief(Smi::FromInt(memento_found_count()));
-  os << "\n - memento create count: "
-     << Brief(Smi::FromInt(memento_create_count()));
-  os << "\n - pretenure decision: "
-     << Brief(Smi::FromInt(pretenure_decision()));
   os << "\n - transition_info: ";
   if (!PointsToLiteral()) {
     ElementsKind kind = GetElementsKind();
@@ -3832,12 +3846,6 @@ void AllocationSite::AllocationSitePrint(std::ostream& os) {
     os << "Object literal with boilerplate " << Brief(boilerplate());
   }
   os << "\n";
-}
-
-void AllocationMemento::AllocationMementoPrint(std::ostream& os) {
-  PrintHeader(os, "AllocationMemento");
-  os << "\n - allocation site: ";
-  GetAllocationSite()->AllocationSitePrint(os);
 }
 
 void ScriptOrModule::ScriptOrModulePrint(std::ostream& os) {
@@ -3949,7 +3957,6 @@ void Script::ScriptPrint(std::ostream& os) {
   os << "\n - name: " << Brief(name());
   os << "\n - line_offset: " << line_offset();
   os << "\n - column_offset: " << column_offset();
-  os << "\n - context data: " << Brief(context_data());
   os << "\n - type: " << static_cast<int>(type());
   os << "\n - line ends: " << Brief(line_ends());
   if (!has_line_ends()) os << " (not set)";
@@ -4811,6 +4818,9 @@ void Symbol::SymbolShortPrint(std::ostream& os) {
 void Map::PrintMapDetails(std::ostream& os) {
   DisallowGarbageCollection no_gc;
   this->MapPrint(os);
+#if V8_ENABLE_WEBASSEMBLY
+  if (IsAnyWasmObjectMap(this)) return;
+#endif  // V8_ENABLE_WEBASSEMBLY
   instance_descriptors()->PrintDescriptors(os);
 }
 
@@ -5076,7 +5086,7 @@ void TransitionArray::PrintInternal(std::ostream& os) {
 
   if (HasSideStepTransitions()) {
     auto sidestep_transitions = GetSideStepTransitions();
-    uint32_t num_transitions = sidestep_transitions->ulength().value();
+    const uint32_t num_transitions = sidestep_transitions->length().value();
     os << "\n   Sidestep transitions #" << num_transitions << ": "
        << Brief(sidestep_transitions);
     for (uint32_t i = 0; i < num_transitions; i++) {

@@ -51,7 +51,8 @@ enum InstanceType : uint16_t;
   V(TurboshaftWord32SetType)         \
   V(TurboshaftWord64RangeType)       \
   V(TurboshaftWord64SetType)         \
-  IF_WASM(V, WasmNull)
+  IF_WASM(V, WasmNull)               \
+  SIMPLE_DATA_ONLY_HEAP_OBJECT_LIST1(V)
 
 #define POINTER_VISITOR_ID_LIST(V)   \
   V(AccessorInfo)                    \
@@ -68,7 +69,6 @@ enum InstanceType : uint16_t;
   V(DataHandler)                     \
   V(DescriptorArray)                 \
   V(DoubleStringCache)               \
-  V(EmbedderDataArray)               \
   V(EphemeronHashTable)              \
   V(ExternalString)                  \
   V(FeedbackCell)                    \
@@ -93,7 +93,6 @@ enum InstanceType : uint16_t;
   V(JSWeakCollection)                \
   V(JSWeakRef)                       \
   V(Map)                             \
-  V(MegaDomHandler)                  \
   V(NativeContext)                   \
   V(Oddball)                         \
   V(OnHeapBasicBlockProfilerData)    \
@@ -138,7 +137,7 @@ enum InstanceType : uint16_t;
   IF_WASM(V, WasmTagObject)          \
   IF_WASM(V, WasmTypeInfo)           \
   V(WeakCell)                        \
-  SIMPLE_HEAP_OBJECT_LIST1(V)
+  SIMPLE_POINTER_HEAP_OBJECT_LIST1(V)
 
 #define TRUSTED_VISITOR_ID_LIST(V) CONCRETE_TRUSTED_OBJECT_TYPE_LIST1(V)
 
@@ -157,6 +156,17 @@ enum VisitorId {
 // clang-format on
 #undef VISITOR_ID_ENUM_DECL
 };
+
+// First visitor ID belonging to TRUSTED_VISITOR_ID_LIST. All trusted visitor
+// IDs lie in [kFirstTrustedVisitorId, kVisitorIdCount).
+constexpr VisitorId kFirstTrustedVisitorId = []() constexpr {
+  constexpr VisitorId kTrustedIds[] = {
+#define VISITOR_ID_ELEM(id) kVisit##id,
+      TRUSTED_VISITOR_ID_LIST(VISITOR_ID_ELEM)
+#undef VISITOR_ID_ELEM
+  };
+  return kTrustedIds[0];
+}();
 
 V8_EXPORT_PRIVATE const char* ToString(VisitorId visitor_id);
 
@@ -260,11 +270,19 @@ V8_OBJECT class Map : public HeapObject {
   // Instance size.
   // Size in bytes or kVariableSizeSentinel if instances do not have
   // a fixed size.
-  DECL_INT_ACCESSORS(instance_size)
+  // Inline getters here (matching instance_type()) to avoid a circular
+  // dependency between heap-object-inl.h and map-inl.h.
+  inline int instance_size() const {
+    return instance_size_in_words() << kTaggedSizeLog2;
+  }
+  inline void set_instance_size(int value);
   DECL_RELEASE_ACQUIRE_INT_ACCESSORS(instance_size)
   // Size in words or kVariableSizeSentinel if instances do not have
   // a fixed size.
-  DECL_INT_ACCESSORS(instance_size_in_words)
+  inline int instance_size_in_words() const {
+    return instance_size_in_words_.load(std::memory_order_relaxed);
+  }
+  inline void set_instance_size_in_words(int value);
   DECL_RELEASE_ACQUIRE_INT_ACCESSORS(instance_size_in_words)
 
   // [inobject_properties_start_or_constructor_function_index]:
@@ -563,7 +581,6 @@ V8_OBJECT class Map : public HeapObject {
   inline bool has_nonextensible_elements() const;
   inline bool has_sealed_elements() const;
   inline bool has_frozen_elements() const;
-  inline bool has_shared_array_elements() const;
 
   // Weakly checks whether a map is detached from all transition trees. If this
   // returns true, the map is guaranteed to be detached. If it returns false,

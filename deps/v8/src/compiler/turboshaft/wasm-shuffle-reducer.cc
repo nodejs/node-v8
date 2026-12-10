@@ -554,7 +554,7 @@ void WasmShuffleAnalyzer::ProcessReplaceLane(
         ElementSizeInBytes(Simd128ReplaceLaneOp::element_rep(replace_op.kind));
     if (load->saturated_use_count.Is(1) &&
         load->loaded_rep.SizeInBytes() == replace_bytes &&
-        !load->kind.tagged_base && !load->kind.is_atomic) {
+        !load->kind.tagged_base && !load->kind.is_atomic()) {
       AddLoadLaneCandidate(load, replace_op);
     }
   }
@@ -933,7 +933,7 @@ void WasmShuffleAnalyzer::ProcessShuffle(const Simd128ShuffleOp& shuffle) {
     return;
   }
 
-  // Experimental flags controls the generation of deinterleaving loads.
+  // Flags controls the generation of deinterleaving loads.
   if (v8_flags.wasm_deinterleave_loads) {
     auto* load_left = left.TryCast<LoadOp>();
     auto* load_right = right.TryCast<LoadOp>();
@@ -946,9 +946,8 @@ void WasmShuffleAnalyzer::ProcessShuffle(const Simd128ShuffleOp& shuffle) {
     }
   }
 
-  // Experimental flags controls reducing shuffles depending on specific bit
-  // patterns.
-  if (v8_flags.future_wasm_simd_opt) {
+  // Flags controls reducing shuffles depending on specific bit patterns.
+  if (v8_flags.wasm_deep_shuffle_opt) {
     auto* shuffle_left = left.TryCast<Simd128ShuffleOp>();
     auto* shuffle_right = right.TryCast<Simd128ShuffleOp>();
     if (shuffle_left && shuffle_left->kind == Simd128ShuffleOp::Kind::kI8x16 &&

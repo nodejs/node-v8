@@ -17,7 +17,7 @@
 #include "src/heap/marking-state-inl.h"
 #include "src/heap/marking-worklist-inl.h"
 #include "src/heap/marking.h"
-#include "src/heap/pretenuring-handler-inl.h"
+#include "src/heap/memory-chunk-layout.h"
 #include "src/heap/spaces.h"
 #include "src/objects/casting.h"
 #include "src/objects/compressed-slots.h"
@@ -60,7 +60,7 @@ bool MarkingVisitorBase<ConcreteVisitor>::MarkObject(
 
 template <typename ConcreteVisitor>
 template <typename THeapObjectSlot>
-void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
+void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObjectImpl(
     Tagged<HeapObject> host, THeapObjectSlot slot,
     Tagged<HeapObject> heap_object) {
   // The general sequence for making sure that only published objects are
@@ -82,21 +82,16 @@ void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
   if (!target_worklist) {
     return;
   }
-  // TODO(chromium:1495151): Remove after diagnosing.
-  if (V8_UNLIKELY(!MemoryChunk::FromHeapObject(heap_object)->IsMarking() &&
-                  IsFreeSpaceOrFiller(heap_object))) {
-    heap_->isolate()->PushParamsAndDie(
-        "marking non-marking free space or filler",
-        reinterpret_cast<void*>(host->map().ptr()),
-        reinterpret_cast<void*>(host->address()),
-        reinterpret_cast<void*>(slot.address()),
-        reinterpret_cast<void*>(
-            BasePage::FromHeapObject(heap_->isolate(), heap_object)
-                ->owner()
-                ->identity()));
-  }
   MarkObject(host, heap_object, target_worklist.value());
   concrete_visitor()->RecordSlot(host, slot, heap_object);
+}
+
+template <typename ConcreteVisitor>
+template <typename THeapObjectSlot>
+void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
+    Tagged<HeapObject> host, THeapObjectSlot slot,
+    Tagged<HeapObject> heap_object) {
+  ProcessStrongHeapObjectImpl<THeapObjectSlot>(host, slot, heap_object);
 }
 
 // static
@@ -172,7 +167,8 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitPointersImpl(
       // If the reference changes concurrently from strong to weak, the write
       // barrier will treat the weak reference as strong, so we won't miss the
       // weak reference.
-      ProcessStrongHeapObject(host, THeapObjectSlot(slot), heap_object);
+      ProcessStrongHeapObjectImpl<THeapObjectSlot>(host, THeapObjectSlot(slot),
+                                                   heap_object);
     } else if (TSlot::kCanBeWeak && object.GetHeapObjectIfWeak(&heap_object)) {
       ProcessWeakHeapObject(host, THeapObjectSlot(slot), heap_object);
     }
@@ -237,33 +233,24 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitExternalPointer(
     Tagged<HeapObject> host, ExternalPointerSlot slot) {
 #ifdef V8_COMPRESS_POINTERS
   DCHECK(!slot.tag_range().IsEmpty());
-  if (!slot.HasExternalPointerHandle()) {
-    return;
-  }
   const ExternalPointerHandle handle = slot.Relaxed_LoadHandle();
   ExternalPointerTable* table;
   ExternalPointerTable::Space* space;
   if (IsSharedExternalPointerType(slot.tag_range())) {
+    // Client isolates do not sweep `shared_external_pointer_space()`. Live
+    // client `ExternalString` entries are marked during the shared GC atomic
+    // pause via `external_string_table_` while client heaps are stopped.
+    if (!heap_->isolate()->owns_shareable_data()) {
+      DCHECK(!HeapLayout::InWritableSharedSpace(host));
+      return;
+    }
     table = shared_external_pointer_table_;
     space = shared_external_pointer_space_;
   } else {
     table = external_pointer_table_;
-    if constexpr (v8_flags.sticky_mark_bits.value()) {
-      // Everything is considered old during major GC.
-      DCHECK(!HeapLayout::InYoungGeneration(host));
-      if (handle == kNullExternalPointerHandle) return;
-      // The object may either be in young or old EPT.
-      if (table->Contains(heap_->young_external_pointer_space(), handle)) {
-        space = heap_->young_external_pointer_space();
-      } else {
-        DCHECK(table->Contains(heap_->old_external_pointer_space(), handle));
-        space = heap_->old_external_pointer_space();
-      }
-    } else {
-      space = HeapLayout::InYoungGeneration(host)
-                  ? heap_->young_external_pointer_space()
-                  : heap_->old_external_pointer_space();
-    }
+    space = HeapLayout::InYoungGeneration(host)
+                ? heap_->young_external_pointer_space()
+                : heap_->old_external_pointer_space();
   }
   table->Mark(space, handle, slot.address(), slot.tag_range());
   if (slot.tag_range() != kArrayBufferExtensionTag) {
@@ -307,8 +294,15 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitCppHeapPointer(
   Address cpp_heap_pointer = slot.load();
 #endif  // !V8_COMPRESS_POINTERS
   if (cpp_heap_pointer) {
-    local_marking_worklists_->cpp_marking_state()->MarkAndPush(
-        reinterpret_cast<void*>(cpp_heap_pointer));
+    if (local_marking_worklists_->cpp_marking_state()) {
+      local_marking_worklists_->cpp_marking_state()->MarkAndPush(
+          reinterpret_cast<void*>(cpp_heap_pointer));
+    } else {
+      // CppHeap is not participating in this major GC (JS-only major GC with
+      // stack when conservative stack scanning is unsupported). The CHPT entry
+      // was still marked above.
+      DCHECK(!heap_->CanCollectCppHeapWithStack());
+    }
   }
 }
 
@@ -651,7 +645,8 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitFixedArrayWithProgressTracker(
       }
     }
     concrete_visitor()
-        ->template VisitMapPointerIfNeeded<VisitorId::kVisitFixedArray>(object);
+        ->template VisitMapPointerIfNeeded<VisitorId::kVisitFixedArray>(object,
+                                                                        map);
     start = FixedArray::BodyDescriptor::kStartOffset;
     end = std::min(size, MarkingProgressTracker::kChunkSize);
   } else {
@@ -681,13 +676,24 @@ template <typename ConcreteVisitor>
 size_t MarkingVisitorBase<ConcreteVisitor>::VisitFixedArray(
     Tagged<Map> map, Tagged<FixedArray> object,
     MaybeObjectSize maybe_object_size) {
-  MarkingProgressTracker& progress_tracker =
-      MutablePage::FromHeapObject(heap_->isolate(), object)
-          ->marking_progress_tracker();
-  return concrete_visitor()->CanUpdateValuesInHeap() &&
-                 progress_tracker.IsEnabled()
-             ? VisitFixedArrayWithProgressTracker(map, object, progress_tracker)
-             : Base::VisitFixedArray(map, object, maybe_object_size);
+  if constexpr (ConcreteVisitor::CanUpdateValuesInHeap()) {
+    const bool maybe_large_object =
+        MemoryChunkLayout::MaybeIsLargeDataObject(object);
+    DCHECK_IMPLIES(!maybe_large_object,
+                   !MutablePage::FromHeapObject(heap_->isolate(), object)
+                        ->marking_progress_tracker()
+                        .IsEnabled());
+    if (maybe_large_object) [[unlikely]] {
+      MarkingProgressTracker& progress_tracker =
+          MutablePage::FromHeapObject(heap_->isolate(), object)
+              ->marking_progress_tracker();
+      if (progress_tracker.IsEnabled()) {
+        return VisitFixedArrayWithProgressTracker(map, object,
+                                                  progress_tracker);
+      }
+    }
+  }
+  return Base::VisitFixedArray(map, object, maybe_object_size);
 }
 
 // ===========================================================================
@@ -816,7 +822,7 @@ template <typename ConcreteVisitor>
 size_t MarkingVisitorBase<ConcreteVisitor>::VisitDescriptorArray(
     Tagged<Map> map, Tagged<DescriptorArray> array, MaybeObjectSize) {
   this->template VisitMapPointerIfNeeded<VisitorId::kVisitDescriptorArray>(
-      array);
+      array, map);
   const int size = DescriptorArray::BodyDescriptor::SizeOf(map, array);
   VisitPointers(array, array->GetFirstPointerSlot(),
                 array->GetDescriptorSlot(0));
@@ -824,15 +830,6 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitDescriptorArray(
                 MaybeObjectSlot(array->GetDescriptorSlot(
                     array->number_of_all_descriptors())));
   return size;
-}
-
-template <typename ConcreteVisitor>
-size_t MarkingVisitorBase<ConcreteVisitor>::VisitMap(
-    Tagged<Map> meta_map, Tagged<Map> map, MaybeObjectSize maybe_object_size) {
-  // Mark the pointer fields of the Map. If there is a transitions array, it has
-  // been marked already, so it is fine that one of these fields contains a
-  // pointer to it.
-  return Base::VisitMap(meta_map, map, maybe_object_size);
 }
 
 template <typename ConcreteVisitor>

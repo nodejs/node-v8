@@ -228,38 +228,38 @@
   V(JSConstructWithArrayLike)   \
   V(JSConstructWithSpread)
 
-#define JS_OTHER_OP_LIST(V)            \
-  JS_CALL_OP_LIST(V)                   \
-  JS_CONSTRUCT_OP_LIST(V)              \
-  V(JSAsyncFunctionAwait)              \
-  V(JSAsyncFunctionEnter)              \
-  V(JSAsyncFunctionReject)             \
-  V(JSAsyncFunctionResolve)            \
-  V(JSCallRuntime)                     \
-  V(JSDetachContextCell)               \
-  V(JSForInEnumerate)                  \
-  V(JSForInNext)                       \
-  V(JSForInPrepare)                    \
-  V(JSGetIterator)                     \
-  V(JSForOfNext)                       \
-  V(JSLoadMessage)                     \
-  V(JSStoreMessage)                    \
-  V(JSLoadModule)                      \
-  V(JSStoreModule)                     \
-  V(JSGetImportMeta)                   \
-  V(JSGeneratorStore)                  \
-  V(JSGeneratorRestoreContinuation)    \
-  V(JSGeneratorRestoreContextNoCell)   \
-  V(JSGeneratorRestoreRegister)        \
-  V(JSGeneratorRestoreInputOrDebugPos) \
-  V(JSFulfillPromise)                  \
-  V(JSPerformPromiseThen)              \
-  V(JSPromiseResolve)                  \
-  V(JSRejectPromise)                   \
-  V(JSResolvePromise)                  \
-  V(JSStackCheck)                      \
-  V(JSObjectIsArray)                   \
-  V(JSRegExpTest)                      \
+#define JS_OTHER_OP_LIST(V)          \
+  JS_CALL_OP_LIST(V)                 \
+  JS_CONSTRUCT_OP_LIST(V)            \
+  V(JSAsyncFunctionAwait)            \
+  V(JSAsyncFunctionEnter)            \
+  V(JSAsyncFunctionReject)           \
+  V(JSAsyncFunctionResolve)          \
+  V(JSCallRuntime)                   \
+  V(JSDetachContextCell)             \
+  V(JSForInEnumerate)                \
+  V(JSForInNext)                     \
+  V(JSForInPrepare)                  \
+  V(JSGetIterator)                   \
+  V(JSForOfNext)                     \
+  V(JSLoadMessage)                   \
+  V(JSStoreMessage)                  \
+  V(JSLoadModule)                    \
+  V(JSStoreModule)                   \
+  V(JSGetImportMeta)                 \
+  V(JSGeneratorStore)                \
+  V(JSGeneratorRestoreContinuation)  \
+  V(JSGeneratorRestoreContextNoCell) \
+  V(JSGeneratorRestoreRegister)      \
+  V(JSGeneratorRestoreInput)         \
+  V(JSFulfillPromise)                \
+  V(JSPerformPromiseThen)            \
+  V(JSPromiseResolve)                \
+  V(JSRejectPromise)                 \
+  V(JSResolvePromise)                \
+  V(JSStackCheck)                    \
+  V(JSObjectIsArray)                 \
+  V(JSRegExpTest)                    \
   V(JSDebugger)
 
 #define JS_OP_LIST(V)     \
@@ -607,23 +607,17 @@
 #define SIMPLIFIED_WASM_OP_LIST(V) \
   V(AssertNotNull)                 \
   V(IsNull)                        \
-  V(IsNotNull)                     \
   V(Null)                          \
   V(RttCanon)                      \
   V(WasmTypeCast)                  \
   V(WasmTypeCastAbstract)          \
-  V(WasmTypeCheck)                 \
-  V(WasmTypeCheckAbstract)         \
   V(WasmAnyConvertExtern)          \
   V(WasmExternConvertAny)          \
   V(WasmStructGet)                 \
   V(WasmStructSet)                 \
   V(WasmArrayGet)                  \
   V(WasmArraySet)                  \
-  V(WasmArrayLength)               \
-  V(WasmArrayInitializeLength)     \
-  V(StringAsWtf16)                 \
-  V(StringPrepareForGetCodeunit)
+  V(WasmArrayLength)
 
 #define SIMPLIFIED_OP_LIST(V)                 \
   SIMPLIFIED_CHANGE_OP_LIST(V)                \
@@ -849,7 +843,6 @@
   V(TryTruncateFloat64ToInt32)           \
   V(TryTruncateFloat64ToUint32)          \
   V(ChangeInt32ToFloat64)                \
-  V(BitcastWord32ToWord64)               \
   V(ChangeInt32ToInt64)                  \
   V(ChangeInt64ToFloat64)                \
   V(ChangeUint32ToFloat64)               \
@@ -1276,10 +1269,8 @@
   V(I8x32GeU)                      \
   V(I32x8SConvertF32x8)            \
   V(I32x8UConvertF32x8)            \
-  V(F64x4ConvertI32x4S)            \
   V(F32x8SConvertI32x8)            \
   V(F32x8UConvertI32x8)            \
-  V(F32x4DemoteF64x4)              \
   V(I64x4SConvertI32x4)            \
   V(I64x4UConvertI32x4)            \
   V(I32x8SConvertI16x8)            \
@@ -1338,7 +1329,6 @@
   V(F64x4Splat)                    \
   V(F32x8Splat)                    \
   V(F16x16Splat)                   \
-  V(I8x32Shuffle)                  \
   V(F32x8Qfma)                     \
   V(F32x8Qfms)                     \
   V(F64x4Qfma)                     \
@@ -1360,12 +1350,11 @@
   V(F32x8Trunc)                    \
   V(F32x8NearestInt)
 
-#define VALUE_OP_LIST(V)                 \
-  COMMON_OP_LIST(V)                      \
-  SIMPLIFIED_OP_LIST(V)                  \
-  MACHINE_OP_LIST(V)                     \
-  MACHINE_SIMD128_OP_LIST(V)             \
-  IF_SIMD256(MACHINE_SIMD256_OP_LIST, V) \
+#define VALUE_OP_LIST(V)     \
+  COMMON_OP_LIST(V)          \
+  SIMPLIFIED_OP_LIST(V)      \
+  MACHINE_OP_LIST(V)         \
+  MACHINE_SIMD128_OP_LIST(V) \
   JS_OP_LIST(V)
 
 // The combination of all operators at all levels and the common operators.

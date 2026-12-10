@@ -81,7 +81,7 @@ const uint32_t kUncachedExternalStringTag = 1 << 4;
 // Runtime code that shares strings with other threads directly need to manually
 // set this bit.
 //
-// TODO(v8:12007): External strings cannot be shared yet.
+// External strings cannot be shared.
 //
 // TODO(v8:12007): This bit is currently ignored on internalized strings, which
 // are either always shared or always not shared depending on
@@ -159,14 +159,6 @@ enum InstanceType : uint16_t {
       kOneByteStringTag | kThinStringTag | kNotInternalizedTag,
   SHARED_SEQ_TWO_BYTE_STRING_TYPE = SEQ_TWO_BYTE_STRING_TYPE | kSharedStringTag,
   SHARED_SEQ_ONE_BYTE_STRING_TYPE = SEQ_ONE_BYTE_STRING_TYPE | kSharedStringTag,
-  SHARED_EXTERNAL_TWO_BYTE_STRING_TYPE =
-      EXTERNAL_TWO_BYTE_STRING_TYPE | kSharedStringTag,
-  SHARED_EXTERNAL_ONE_BYTE_STRING_TYPE =
-      EXTERNAL_ONE_BYTE_STRING_TYPE | kSharedStringTag,
-  SHARED_UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE =
-      UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE | kSharedStringTag,
-  SHARED_UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE =
-      UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE | kSharedStringTag,
 
 // Most instance types are defined in Torque, with the exception of the string
 // types above. They are ordered by inheritance hierarchy so that we can easily
@@ -303,7 +295,7 @@ V8_EXPORT_PRIVATE std::string ToString(InstanceType instance_type);
 #define UNIQUE_LEAF_INSTANCE_TYPE_MAP_LIST_GENERATOR(V, _)                     \
   V(_, AccessorInfoMap, accessor_info_map, AccessorInfo)                       \
   V(_, AccessorPairMap, accessor_pair_map, AccessorPair)                       \
-  V(_, AllocationMementoMap, allocation_memento_map, AllocationMemento)        \
+  V(_, AllocationSiteMap, allocation_site_map, AllocationSite)                 \
   V(_, ArrayBoilerplateDescriptionMap, array_boilerplate_description_map,      \
     ArrayBoilerplateDescription)                                               \
   V(_, BreakPointMap, break_point_map, BreakPoint)                             \
@@ -323,7 +315,6 @@ V8_EXPORT_PRIVATE std::string ToString(InstanceType instance_type);
   V(_, FunctionTemplateInfoMap, function_template_info_map,                    \
     FunctionTemplateInfo)                                                      \
   V(_, InterpreterDataMap, interpreter_data_map, InterpreterData)              \
-  V(_, MegaDomHandlerMap, mega_dom_handler_map, MegaDomHandler)                \
   V(_, ObjectTemplateInfoMap, object_template_info_map, ObjectTemplateInfo)    \
   V(_, PreparseDataMap, preparse_data_map, PreparseData)                       \
   V(_, PropertyArrayMap, property_array_map, PropertyArray)                    \

@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <string>
+#include <string_view>
 
 #include "cppgc/common.h"
 #include "v8-data.h"          // NOLINT(build/include_directory)
@@ -195,6 +196,12 @@ using InterruptCallback = void (*)(Isolate* isolate, void* data);
 using PrintCurrentStackTraceFilterCallback =
     bool (*)(Isolate* isolate, Local<String> script_name);
 
+// Returns true to print a stack frame, or false to print "<redacted>" instead.
+// See the origin-aware overload of Message::PrintCurrentStackTrace for which
+// script is passed in.
+using PrintCurrentStackTraceWithOriginFilterCallback = bool (*)(
+    Isolate* isolate, Local<String> script_name, bool is_shared_cross_origin);
+
 /**
  * This callback is invoked when the heap size is close to the heap limit and
  * V8 is likely to abort with out-of-memory error.
@@ -247,27 +254,42 @@ using LogEventCallback = void (*)(const char* name,
                                   int /* LogEventStatus */ status);
 
 // --- Crashkeys Callback ---
-enum class CrashKeyId {
-  kIsolateAddress,
-  kReadonlySpaceFirstPageAddress,
-  kMapSpaceFirstPageAddress V8_ENUM_DEPRECATE_SOON("Map space got removed"),
-  kOldSpaceFirstPageAddress,
-  kCodeRangeBaseAddress,
-  kCodeSpaceFirstPageAddress,
-  kDumpType,
-  kSnapshotChecksumCalculated,
-  kSnapshotChecksumExpected,
-};
+enum class V8_DEPRECATE_SOON("Use V8::SetCrashKeyCallbacks instead")
+    CrashKeyId {
+      kIsolateAddress,
+      kReadonlySpaceFirstPageAddress,
+      kMapSpaceFirstPageAddress V8_ENUM_DEPRECATE_SOON("Map space got removed"),
+      kOldSpaceFirstPageAddress,
+      kCodeRangeBaseAddress,
+      kCodeSpaceFirstPageAddress,
+      kDumpType,
+      kSnapshotChecksumCalculated,
+      kSnapshotChecksumExpected,
+    };
 
-using AddCrashKeyCallback = void (*)(CrashKeyId id, const std::string& value);
+START_ALLOW_USE_DEPRECATED()
+using AddCrashKeyCallback V8_DEPRECATE_SOON(
+    "Use V8::SetCrashKeyCallbacks instead") =
+    void (*)(CrashKeyId id, const std::string& value);
+END_ALLOW_USE_DEPRECATED()
 
-// --- CrashKeyString Callbacks ---
+// --- CrashKey Callbacks ---
 using CrashKey = void*;
 enum class CrashKeySize { Size32, Size64, Size256, Size1024 };
 
-using AllocateCrashKeyStringCallback =
+// Allocates a new crash key with the given `key` name and maximum value `size`.
+// Embedders do not need to deduplicate by `key` name: V8 caches the returned
+// `CrashKey` handle in static storage whenever a key may be updated multiple
+// times. Returns nullptr if crash keys are not supported or initialized.
+using AllocateCrashKeyCallback = CrashKey (*)(const char key[],
+                                              CrashKeySize size);
+using SetCrashKeyCallback = void (*)(CrashKey key, std::string_view value);
+
+using AllocateCrashKeyStringCallback V8_DEPRECATE_SOON(
+    "Use AllocateCrashKeyCallback with V8::SetCrashKeyCallbacks instead") =
     std::function<CrashKey(const char key[], CrashKeySize size)>;
-using SetCrashKeyStringCallback =
+using SetCrashKeyStringCallback V8_DEPRECATE_SOON(
+    "Use SetCrashKeyCallback with V8::SetCrashKeyCallbacks instead") =
     std::function<void(CrashKey key, const std::string_view value)>;
 
 // --- Enter/Leave Script Callback ---
@@ -313,7 +335,9 @@ using FailedAccessCheckCallback = void (*)(Local<Object> target,
                                            AccessType type, Local<Value> data);
 
 // --- WebAssembly compilation callbacks ---
-using ExtensionCallback = bool (*)(const FunctionCallbackInfo<Value>&);
+using ExtensionCallback V8_DEPRECATED(
+    "Use WasmModuleCallback or WasmInstanceCallback instead") =
+    bool (*)(const FunctionCallbackInfo<Value>&);
 using WasmModuleCallback = bool (*)(Isolate* isolate, Local<Value> source);
 using WasmInstanceCallback = bool (*)(Isolate* isolate, Local<Value> source);
 

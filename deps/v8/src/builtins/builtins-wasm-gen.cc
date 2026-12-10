@@ -32,14 +32,6 @@ WasmBuiltinsAssembler::LoadInstanceDataFromFrame() {
       "from trusted stack slot");
 }
 
-TNode<WasmTrustedInstanceData>
-WasmBuiltinsAssembler::LoadTrustedDataFromInstance(
-    TNode<WasmInstanceObject> instance_object) {
-  return LoadTrustedPointerFromObject<
-      kWasmTrustedInstanceDataTrustedPointerTag>(
-      instance_object, offsetof(WasmInstanceObject, trusted_data_));
-}
-
 TNode<NativeContext> WasmBuiltinsAssembler::LoadContextFromWasmOrJsFrame() {
   static_assert(BuiltinFrameConstants::kFunctionOffset ==
                 WasmFrameConstants::kWasmInstanceDataOffset);
@@ -94,12 +86,6 @@ TNode<FixedArray> WasmBuiltinsAssembler::LoadFuncRefsFromInstanceData(
     TNode<WasmTrustedInstanceData> trusted_data) {
   return LoadObjectField<FixedArray>(trusted_data,
                                      WasmTrustedInstanceData::kFuncRefsOffset);
-}
-
-TNode<FixedArray> WasmBuiltinsAssembler::LoadManagedObjectMapsFromInstanceData(
-    TNode<WasmTrustedInstanceData> trusted_data) {
-  return LoadObjectField<FixedArray>(
-      trusted_data, WasmTrustedInstanceData::kManagedObjectMapsOffset);
 }
 
 TNode<Float64T> WasmBuiltinsAssembler::StringToFloat64(TNode<String> input) {
@@ -268,6 +254,25 @@ TNode<Object> WasmBuiltinsAssembler::LoadWasmRefFromSlot(
   return BitcastWordToTagged(UncheckedCast<IntPtrT>(
       LoadFromObject(MachineType::IntPtr(), object, untagged_offset)));
 #endif
+}
+
+// Emit a branchless conditional move when supported so neither same-instance
+// nor cross-instance CallIndirectIC hits take a branch here. Bitcasting the
+// tagged values through WordT is GC-safe because WordSelect has no safepoints
+// (and cross_instance_symbol is an immortal read-only root).
+TNode<Object> WasmBuiltinsAssembler::SelectCallIndirectTarget(
+    TNode<BoolT> is_same_instance, TNode<Smi> same_instance_target,
+    TNode<Symbol> cross_instance_symbol) {
+  if (IsWordSelectSupported()) {
+    TNode<WordT> selected =
+        WordSelect(is_same_instance,
+                   BitcastTaggedToWordForTagAndSmiBits(same_instance_target),
+                   BitcastTaggedToWord(cross_instance_symbol));
+    return BitcastWordToTagged(selected);
+  } else {
+    return SelectConstant<Object>(is_same_instance, same_instance_target,
+                                  cross_instance_symbol);
+  }
 }
 
 // Wasm uses private symbols (e.g. wasm_exception_tag_symbol) to stamp certain

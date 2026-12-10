@@ -9,6 +9,7 @@
 #include "src/ast/ast.h"
 #include "src/ast/scopes.h"
 #include "src/base/strong-alias.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/codegen/compiler.h"
 #include "src/codegen/optimized-compilation-info.h"
 #include "src/common/globals.h"
@@ -17,6 +18,7 @@
 #include "src/heap/combined-heap.h"
 #include "src/objects/abstract-code-inl.h"
 #include "src/objects/shared-function-info-inl.h"
+#include "src/sandbox/check.h"
 #include "src/strings/string-builder-inl.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -46,6 +48,13 @@ uint32_t SharedFunctionInfo::Hash() {
 SharedFunctionInfo::SharedFunctionInfo(const AllocationWitness& witness,
                                        int unique_id)
     : HeapObject(witness.roots().shared_function_info_map()),
+      // Set the function data to the "illegal" builtin by default. Ideally
+      // we'd use some sort of "uninitialized" marker here, but it's cheaper
+      // to use a valid builtin and avoid having to do uninitialized checks
+      // elsewhere.
+      untrusted_function_data_(Smi::FromEnum(Builtin::kIllegal)),
+      // Set the name to the no-name sentinel, this can be updated later.
+      name_or_scope_info_(kNoSharedNameSentinel),
       // Generally functions won't have feedback, unless they have been created
       // from a FunctionLiteral. Those can just reset this field to keep the
       // SharedFunctionInfo in a consistent state.
@@ -57,8 +66,16 @@ SharedFunctionInfo::SharedFunctionInfo(const AllocationWitness& witness,
 
 SharedFunctionInfo::SharedFunctionInfo(const AllocationWitness& witness,
                                        Tagged<SharedFunctionInfo> other,
-                                       IsolateForSandbox isolate)
-    : HeapObject(witness.roots().shared_function_info_map()) {
+                                       int unique_id, IsolateForSandbox isolate)
+    : HeapObject(witness.roots().shared_function_info_map()),
+      untrusted_function_data_(Smi::FromEnum(Builtin::kIllegal)),
+      name_or_scope_info_(kNoSharedNameSentinel),
+      script_(witness, other->script(kAcquireLoad)),
+      length_(other->length()),
+      formal_parameter_count_(other->formal_parameter_count()),
+      function_token_offset_(other->function_token_offset()),
+      function_literal_id_(other->function_literal_id(kRelaxedLoad)),
+      unique_id_(unique_id) {
   CopyFrom(other, isolate);
 }
 
@@ -136,7 +153,7 @@ SharedFunctionInfo::ScriptIterator::ScriptIterator(Handle<WeakFixedArray> infos)
     : infos_(infos), index_(0) {}
 
 Tagged<SharedFunctionInfo> SharedFunctionInfo::ScriptIterator::Next() {
-  const uint32_t infos_len = infos_->ulength().value();
+  const uint32_t infos_len = infos_->length().value();
   while (index_ < infos_len) {
     Tagged<MaybeObject> raw = infos_->get(index_++);
     Tagged<HeapObject> heap_object;
@@ -179,7 +196,7 @@ void SharedFunctionInfo::SetScript(IsolateForSandbox isolate,
     Tagged<WeakFixedArray> list = script->infos();
 #ifdef DEBUG
     DCHECK_LT(static_cast<uint32_t>(function_literal_id),
-              list->ulength().value());
+              list->length().value());
     Tagged<MaybeObject> maybe_object = list->get(function_literal_id);
     Tagged<HeapObject> heap_object;
     if (maybe_object.GetHeapObjectIfWeak(&heap_object)) {
@@ -199,7 +216,7 @@ void SharedFunctionInfo::SetScript(IsolateForSandbox isolate,
     Tagged<WeakFixedArray> list = old_script->infos();
 #ifdef DEBUG
     DCHECK_LT(static_cast<uint32_t>(function_literal_id),
-              list->ulength().value());
+              list->length().value());
     Tagged<MaybeObject> maybe_object = list->get(function_literal_id);
     Tagged<HeapObject> heap_object;
     if (maybe_object.GetHeapObjectIfWeak(&heap_object)) {
@@ -215,23 +232,27 @@ void SharedFunctionInfo::SetScript(IsolateForSandbox isolate,
 
 void SharedFunctionInfo::CopyFrom(Tagged<SharedFunctionInfo> other,
                                   IsolateForSandbox isolate) {
+  // Immutable identity fields must already match (except script_ and
+  // unique_id_, which belong to `this` when merging compiled data from another
+  // Script). Never overwrite them on a live SharedFunctionInfo: concurrent
+  // compiler threads (e.g. JSHeapBroker) read fields such as
+  // formal_parameter_count_ and unique_id_ off-thread.
+  CHECK_EQ(length(), other->length());
+  CHECK_EQ(formal_parameter_count(), other->formal_parameter_count());
+  CHECK_EQ(function_token_offset(), other->function_token_offset());
+  CHECK_EQ(function_literal_id(kRelaxedLoad),
+           other->function_literal_id(kRelaxedLoad));
+
   set_name_or_scope_info(other->name_or_scope_info(kAcquireLoad),
                          kReleaseStore);
 
-  set_outer_scope_info_or_feedback_metadata(
-      other->outer_scope_info_or_feedback_metadata());
-  set_script(other->script(kAcquireLoad), kReleaseStore);
-
-  set_length(other->length());
-  set_formal_parameter_count(other->formal_parameter_count());
-  set_function_token_offset(other->function_token_offset());
+  outer_scope_info_or_feedback_metadata_.Release_Store(
+      this, other->raw_outer_scope_info_or_feedback_metadata(kAcquireLoad));
   set_expected_nof_properties(other->expected_nof_properties());
   set_flags2(other->flags2());
   set_flags(other->flags(kRelaxedLoad), kRelaxedStore);
-  set_function_literal_id(other->function_literal_id(kRelaxedLoad),
-                          kRelaxedStore);
-  set_unique_id(other->unique_id());
   set_age(0);
+  set_feedback_slot(other->feedback_slot());
 
   // Install code last to ensure that the entire SFI is properly initialized if
   // it's compiled.
@@ -241,16 +262,23 @@ void SharedFunctionInfo::CopyFrom(Tagged<SharedFunctionInfo> other,
   } else {
     SetUntrustedData(other->GetUntrustedData());
   }
-
-  set_feedback_slot(other->feedback_slot());
 #if DEBUG
-  // This should now be byte-for-byte identical to the input except for the age
-  // field (could be reset concurrently). Compare content before age field now:
+  // Every field except script_, unique_id_, and age_ (which could be reset
+  // concurrently) should now be byte-for-byte identical to `other`.
   DCHECK_EQ(memcmp(reinterpret_cast<void*>(address()),
                    reinterpret_cast<void*>(other.address()),
-                   offsetof(SharedFunctionInfo, age_)),
+                   offsetof(SharedFunctionInfo, script_)),
             0);
-  // Compare content after age field.
+  static_assert(sizeof(script_) == kTaggedSize);
+  constexpr Address kPastScriptOffset =
+      offsetof(SharedFunctionInfo, script_) + kTaggedSize;
+  DCHECK_EQ(
+      memcmp(reinterpret_cast<void*>(address() + kPastScriptOffset),
+             reinterpret_cast<void*>(other.address() + kPastScriptOffset),
+             offsetof(SharedFunctionInfo, unique_id_) - kPastScriptOffset),
+      0);
+  static_assert(offsetof(SharedFunctionInfo, unique_id_) + sizeof(unique_id_) ==
+                offsetof(SharedFunctionInfo, age_));
   constexpr Address kPastAgeOffset =
       offsetof(SharedFunctionInfo, age_) + SharedFunctionInfo::kAgeSize;
   DCHECK_EQ(memcmp(reinterpret_cast<void*>(address() + kPastAgeOffset),
@@ -460,7 +488,7 @@ Handle<Object> SharedFunctionInfo::GetSourceCodeHarmony(
   builder.AppendCharacter('(');
   DirectHandle<FixedArray> args(
       Cast<Script>(shared->script())->wrapped_arguments(), isolate);
-  const uint32_t argc = args->ulength().value();
+  const uint32_t argc = args->length().value();
   for (uint32_t i = 0; i < argc; i++) {
     if (i > 0) builder.AppendCStringLiteral(", ");
     builder.AppendString(
@@ -470,15 +498,11 @@ Handle<Object> SharedFunctionInfo::GetSourceCodeHarmony(
   builder.AppendString(source);
   builder.AppendCStringLiteral("\n}");
   DirectHandle<String> result;
-  if (builder.Finish().To(&result)) {
+  if (builder.Finish(kDontThrow).ToHandle(&result)) {
     return indirect_handle(result, isolate);
   }
   // This should be extremely rare (only when {source} is close to
-  // String::kMaxLength), but it is reachable. Finish() threw an
-  // invalid-string-length error; clear it, since we return a valid fallback
-  // string rather than propagating the exception.
-  DCHECK(isolate->has_exception());
-  isolate->clear_exception();
+  // String::kMaxLength), but it is reachable.
   return isolate->factory()->NewStringFromAsciiChecked("<too long to print>");
 }
 
@@ -724,6 +748,7 @@ int SharedFunctionInfo::StartPosition() const {
   }
   IsolateForSandbox isolate = GetCurrentIsolateForSandbox();
   if (HasUncompiledData(isolate)) {
+    SYNCHRONIZATION_POINT_TEST_ONLY("BeforeUncompiledDataInStartPosition");
     // Works with or without scope.
     return uncompiled_data(isolate)->start_position();
   }
@@ -827,17 +852,26 @@ void SharedFunctionInfo::EnsureSourcePositionsAvailable(
 
 // static
 void SharedFunctionInfo::InstallDebugBytecode(
-    DirectHandle<SharedFunctionInfo> shared, Isolate* isolate) {
-  DCHECK(shared->HasBytecodeArray());
+    DirectHandle<DebugInfo> debug_info, Isolate* isolate) {
+  DCHECK(!debug_info->HasInstrumentedBytecodeArray());
+  DirectHandle<SharedFunctionInfo> shared(debug_info->shared(), isolate);
+  const bool has_bytecode =
+      shared->HasBytecodeArray() && !shared->HasBaselineCode();
+  SBXCHECK(has_bytecode);
   DirectHandle<BytecodeArray> original_bytecode_array(
-      shared->GetBytecodeArray(isolate), isolate);
+      shared->GetActiveBytecodeArray(isolate), isolate);
   DirectHandle<BytecodeArray> debug_bytecode_array =
       isolate->factory()->CopyBytecodeArray(original_bytecode_array);
 
   {
     DisallowGarbageCollection no_gc;
     base::MutexGuard guard(isolate->shared_function_info_access());
-    Tagged<DebugInfo> debug_info = shared->GetDebugInfo(isolate);
+    const bool valid_data =
+        shared->HasBytecodeArray() && !shared->HasBaselineCode();
+    SBXCHECK(valid_data);
+    Tagged<BytecodeArray> active_bytecode =
+        shared->GetActiveBytecodeArray(isolate);
+    SBXCHECK_EQ(active_bytecode, *original_bytecode_array);
     debug_info->set_original_bytecode_array(*original_bytecode_array,
                                             kReleaseStore);
     debug_info->set_debug_bytecode_array(*debug_bytecode_array, kReleaseStore);
@@ -846,14 +880,21 @@ void SharedFunctionInfo::InstallDebugBytecode(
 }
 
 // static
-void SharedFunctionInfo::UninstallDebugBytecode(
-    Tagged<SharedFunctionInfo> shared, Isolate* isolate) {
+void SharedFunctionInfo::UninstallDebugBytecode(Tagged<DebugInfo> debug_info,
+                                                Isolate* isolate) {
   DisallowGarbageCollection no_gc;
   base::MutexGuard guard(isolate->shared_function_info_access());
-  Tagged<DebugInfo> debug_info = shared->GetDebugInfo(isolate);
+  Tagged<SharedFunctionInfo> shared = debug_info->shared();
   Tagged<BytecodeArray> original_bytecode_array =
       debug_info->OriginalBytecodeArray(isolate);
-  DCHECK(!shared->HasBaselineCode());
+  Tagged<BytecodeArray> debug_bytecode_array =
+      debug_info->DebugBytecodeArray(isolate);
+  const bool valid_data =
+      shared->HasBytecodeArray() && !shared->HasBaselineCode();
+  SBXCHECK(valid_data);
+  Tagged<BytecodeArray> active_bytecode =
+      shared->GetActiveBytecodeArray(isolate);
+  SBXCHECK_EQ(active_bytecode, debug_bytecode_array);
   shared->SetActiveBytecodeArray(original_bytecode_array, isolate);
   debug_info->clear_original_bytecode_array();
   debug_info->clear_debug_bytecode_array();

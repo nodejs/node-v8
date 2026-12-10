@@ -6,7 +6,6 @@
 
 #include "src/heap/mark-compact-inl.h"
 #include "src/heap/marking-visitor-inl.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/js-array-buffer-inl.h"
 
 namespace v8 {
@@ -116,7 +115,7 @@ class ReferenceSummarizerMarkingVisitor
     marking_state_->AddWeakReferenceForReferenceSummarizer(host, obj);
   }
 
-  constexpr bool CanUpdateValuesInHeap() { return false; }
+  static constexpr bool CanUpdateValuesInHeap() { return false; }
 
   ReferenceSummarizerMarkingState* marking_state() const {
     return marking_state_;

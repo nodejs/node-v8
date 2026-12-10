@@ -1424,6 +1424,12 @@ class RepresentationSelector {
       DCHECK(type.Is(TypeCache::Get()->kSafeInteger));
       return MachineType(rep, MachineSemantic::kInt64);
     }
+    if (rep == MachineRepresentation::kWord8 ||
+        rep == MachineRepresentation::kWord16) {
+      // Sub-word loads always sign- or zero-extend to 32 bits in registers,
+      // and Turboshaft has no Word8/Word16 RegisterRepresentation.
+      rep = MachineRepresentation::kWord32;
+    }
     MachineType machine_type(rep, DeoptValueSemanticOf(type));
     DCHECK_IMPLIES(
         machine_type.representation() == MachineRepresentation::kWord32,
@@ -1958,7 +1964,7 @@ class RepresentationSelector {
          NodeProperties::GetType(node).Is(Type::Unsigned32()))) {
       // => unsigned Uint32Mod
       VisitWord32TruncatingBinop<T>(node);
-      if (lower<T>()) DeferReplacement(node, lowering->Uint32Mod(node));
+      if (lower<T>()) ReplaceWithValueNode(node, lowering->Uint32Mod(node));
       return;
     }
     if (BothInputsAre(node, Type::Signed32OrMinusZeroOrNaN()) &&
@@ -1966,7 +1972,7 @@ class RepresentationSelector {
          NodeProperties::GetType(node).Is(Type::Signed32()))) {
       // => signed Int32Mod
       VisitWord32TruncatingBinop<T>(node);
-      if (lower<T>()) DeferReplacement(node, lowering->Int32Mod(node));
+      if (lower<T>()) ReplaceWithValueNode(node, lowering->Int32Mod(node));
       return;
     }
 
@@ -2037,7 +2043,7 @@ class RepresentationSelector {
          NodeProperties::GetType(node).Is(Type::Unsigned32()))) {
       VisitBinop<T>(node, UseInfo::TruncatingWord32(),
                     MachineRepresentation::kWord32, Type::Number());
-      if (lower<T>()) DeferReplacement(node, lowering->Uint32Mod(node));
+      if (lower<T>()) ReplaceWithValueNode(node, lowering->Uint32Mod(node));
       return;
     }
     if (TypeOf(node->InputAt(0)).Is(Type::Signed32()) &&
@@ -2046,7 +2052,7 @@ class RepresentationSelector {
          NodeProperties::GetType(node).Is(Type::Signed32()))) {
       VisitBinop<T>(node, UseInfo::TruncatingWord32(),
                     MachineRepresentation::kWord32, Type::Number());
-      if (lower<T>()) DeferReplacement(node, lowering->Int32Mod(node));
+      if (lower<T>()) ReplaceWithValueNode(node, lowering->Int32Mod(node));
       return;
     }
 
@@ -2168,6 +2174,7 @@ class RepresentationSelector {
                                         CFunctionInfo::Int64Representation repr,
                                         FeedbackSource const& feedback) {
     uint8_t flags = uint8_t(type.GetFlags());
+    START_ALLOW_USE_DEPRECATED()
     if (flags & uint8_t(CTypeInfo::Flags::kEnforceRangeBit) ||
         flags & uint8_t(CTypeInfo::Flags::kClampBit)) {
       DCHECK(repr != CFunctionInfo::Int64Representation::kBigInt);
@@ -2178,6 +2185,7 @@ class RepresentationSelector {
       // an `int32_t`.
       return UseInfo::CheckedNumberAsFloat64(kIdentifyZeros, feedback);
     }
+    END_ALLOW_USE_DEPRECATED()
     switch (type.GetType()) {
       case CTypeInfo::Type::kVoid:
       case CTypeInfo::Type::kUint8:
@@ -2359,7 +2367,7 @@ class RepresentationSelector {
                     UseInfo::Any(), MachineRepresentation::kWord64);
       if (lower<T>()) {
         if (shift_amount > 63) {
-          DeferReplacement(node, jsgraph_->Int64Constant(0));
+          ReplaceWithPureNode(node, jsgraph_->Int64Constant(0));
         } else if (shift_amount == 0) {
           DeferReplacement(node, node->InputAt(0));
         } else {
@@ -2400,7 +2408,7 @@ class RepresentationSelector {
                     UseInfo::Any(), MachineRepresentation::kWord64);
       if (lower<T>()) {
         if (shift_amount > 63) {
-          DeferReplacement(node, jsgraph_->Int64Constant(0));
+          ReplaceWithPureNode(node, jsgraph_->Int64Constant(0));
         } else if (shift_amount == 0) {
           DeferReplacement(node, node->InputAt(0));
         } else {
@@ -3073,20 +3081,24 @@ class RepresentationSelector {
             !truncation.check_safe_integer()) {
           // => unsigned Uint32Div
           VisitWord32TruncatingBinop<T>(node);
-          if (lower<T>()) DeferReplacement(node, lowering->Uint32Div(node));
+          if (lower<T>()) ReplaceWithValueNode(node, lowering->Uint32Div(node));
           return;
         }
         if (BothInputsAreSigned32(node)) {
           if (NodeProperties::GetType(node).Is(Type::Signed32())) {
             // => signed Int32Div
             VisitWord32TruncatingBinop<T>(node);
-            if (lower<T>()) DeferReplacement(node, lowering->Int32Div(node));
+            if (lower<T>()) {
+              ReplaceWithValueNode(node, lowering->Int32Div(node));
+            }
             return;
           }
           if (truncation.IsUsedAsWord32() && !truncation.check_safe_integer()) {
             // => signed Int32Div
             VisitWord32TruncatingBinop<T>(node);
-            if (lower<T>()) DeferReplacement(node, lowering->Int32Div(node));
+            if (lower<T>()) {
+              ReplaceWithValueNode(node, lowering->Int32Div(node));
+            }
             return;
           }
         }
@@ -3583,9 +3595,9 @@ class RepresentationSelector {
             is_asuintn ? Type::UnsignedBigInt64() : Type::SignedBigInt64());
         if (lower<T>()) {
           if (p.bits() == 0) {
-            DeferReplacement(node, InsertTypeOverrideForVerifier(
-                                       Type::UnsignedBigInt63(),
-                                       jsgraph_->Int64Constant(0)));
+            ReplaceWithValueNode(node, InsertTypeOverrideForVerifier(
+                                           Type::UnsignedBigInt63(),
+                                           jsgraph_->Int64Constant(0)));
           } else if (p.bits() == 64) {
             DeferReplacement(node, InsertTypeOverrideForVerifier(
                                        is_asuintn ? Type::UnsignedBigInt64()
@@ -3755,9 +3767,8 @@ class RepresentationSelector {
         VisitUnop<T>(node, UseInfo::Word64(kIdentifyZeros),
                      MachineRepresentation::kWord64);
         if (lower<T>()) {
-          DeferReplacement(
-              node, InsertTypeOverrideForVerifier(NodeProperties::GetType(node),
-                                                  node->InputAt(0)));
+          DeferReplacement(node, InsertTypeOverrideForVerifier(
+                                     TypeOf(node), node->InputAt(0)));
         }
         return;
       }
@@ -3842,10 +3853,7 @@ class RepresentationSelector {
       }
       case IrOpcode::kSpeculativeBigIntDivide:
       case IrOpcode::kSpeculativeBigIntModulus: {
-        if (truncation.IsUnused() && BothInputsAre(node, Type::BigInt())) {
-          VisitUnused<T>(node);
-          return;
-        }
+        // A zero divisor must still throw if the result is unused.
         BigIntOperationHint hint = BigIntOperationHintOf(node->op());
         switch (hint) {
           case BigIntOperationHint::kBigInt64: {
@@ -5031,6 +5039,9 @@ class RepresentationSelector {
       case IrOpcode::kMajorGCForCompilerTesting:
         ProcessRemainingInputs<T>(node, 0);
         return SetOutput<T>(node, MachineRepresentation::kTagged);
+      case IrOpcode::kRetain:
+        return VisitUnop<T>(node, UseInfo::AnyTagged(),
+                            MachineRepresentation::kNone);
       case IrOpcode::kStaticAssert:
         DCHECK(TypeOf(node->InputAt(0)).Is(Type::Boolean()));
         return VisitUnop<T>(node, UseInfo::Bool(),

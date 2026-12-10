@@ -1284,8 +1284,8 @@ HeapEntry* V8HeapExplorer::AddEntry(Tagged<HeapObject> object) {
       const char* tag_name = ToString(tag);
       name = names_->GetFormatted("system / Managed (%s)", tag_name);
     } else if (kAnyForeignExternalPointerTagRange.Contains(tag)) {
-      // Only sandbox configurations set tags properly, so we cannot CHECK here
-      // but merely improve the tag if present.
+      // Only pointer-compression configurations set tags properly, so we cannot
+      // CHECK here but merely improve the tag if present.
       const char* tag_name = ToString(tag);
       name = names_->GetFormatted("system / Foreign (%s)", tag_name);
     }
@@ -1431,8 +1431,8 @@ void V8HeapExplorer::PopulateLineEnds() {
   }
 
   for (auto& script : scripts) {
-    snapshot_->AddScriptLineEnds(script->id(),
-                                 Script::GetLineEnds(isolate(), script));
+    DisallowGarbageCollection no_gc;
+    snapshot_->AddScriptLineEnds(script->id(), script->GetLineEnds(no_gc));
   }
 }
 
@@ -1754,7 +1754,7 @@ void V8HeapExplorer::ExtractJSObjectReferences(HeapEntry* entry,
                          js_fun->bound_target_function(),
                          offsetof(JSBoundFunction, bound_target_function_));
     Tagged<FixedArray> bindings = js_fun->bound_arguments();
-    uint32_t bindings_len = bindings->ulength().value();
+    const uint32_t bindings_len = bindings->length().value();
     for (uint32_t i = 0; i < bindings_len; i++) {
       const char* reference_name = names_->GetFormatted("bound_argument_%d", i);
       SetShortcutReference(entry, reference_name, bindings->get(i));
@@ -1909,6 +1909,7 @@ void V8HeapExplorer::ExtractStringReferences(HeapEntry* entry,
                          offsetof(ThinString, actual_));
   } else if (IsExternalString(string)) {
     Tagged<ExternalString> es = Cast<ExternalString>(string);
+    generator_->GetCppHeapWrappers().insert(es);
     if (const v8::String::ExternalStringResourceBase* resource =
             GetExternalStringResource(es)) {
       ExternalStringRecorder recorder(entry, this, generator_, names_);
@@ -1945,8 +1946,8 @@ void V8HeapExplorer::ExtractEphemeronHashTableReferences(
     Tagged<Object> value = table->get(value_index);
     // This stops auto-generating edges for the key and value from the table.
     // All edges are create by CreateEphmeronEdges() below.
-    MarkVisitedField(table->OffsetOfElementAt(key_index));
-    MarkVisitedField(table->OffsetOfElementAt(value_index));
+    MarkVisitedField(EphemeronHashTable::OffsetOfElementAt(key_index));
+    MarkVisitedField(EphemeronHashTable::OffsetOfElementAt(value_index));
     HeapEntry* key_entry = GetEntry(key);
     HeapEntry* value_entry = GetEntry(value);
     HeapEntry* table_entry = GetEntry(table);
@@ -2017,7 +2018,6 @@ void V8HeapExplorer::ExtractContextReferences(HeapEntry* entry,
 
   if (IsNativeContext(context)) {
     TagObject(context->normalized_map_cache(), "(context norm. map cache)");
-    TagObject(context->embedder_data(), "(context data)");
 
     SetInternalReference(entry, "global_object",
                          context->get(Context::EXTENSION_INDEX, kRelaxedLoad),
@@ -2285,8 +2285,6 @@ void V8HeapExplorer::ExtractScriptReferences(HeapEntry* entry,
   SetInternalReference(entry, "source", script->source(),
                        offsetof(Script, source_));
   SetInternalReference(entry, "name", script->name(), offsetof(Script, name_));
-  SetInternalReference(entry, "context_data", script->context_data(),
-                       offsetof(Script, context_data_));
   TagObject(script->line_ends(), "(script line ends)", HeapEntry::kCode);
   SetInternalReference(entry, "line_ends", script->line_ends(),
                        offsetof(Script, line_ends_));
@@ -2404,7 +2402,7 @@ void V8HeapExplorer::ExtractCodeReferences(HeapEntry* entry,
     TagObject(deoptimization_data, "(code deopt data)", HeapEntry::kCode);
     SetInternalReference(entry, "deoptimization_data", deoptimization_data,
                          Code::kDeoptimizationDataOrInterpreterDataOffset);
-    if (deoptimization_data->ulength().value() > 0) {
+    if (deoptimization_data->length().value() > 0) {
       TagObject(deoptimization_data->FrameTranslation(), "(code deopt data)",
                 HeapEntry::kCode);
       TagObject(deoptimization_data->LiteralArray(), "(code deopt data)",
@@ -2562,10 +2560,11 @@ void V8HeapExplorer::ExtractJSGeneratorObjectReferences(
 
 void V8HeapExplorer::ExtractFixedArrayReferences(HeapEntry* entry,
                                                  Tagged<FixedArray> array) {
-  uint32_t array_len = array->ulength().value();
+  const uint32_t array_len = array->length().value();
   for (uint32_t i = 0, l = array_len; i < l; ++i) {
     DCHECK(!HasWeakHeapObjectTag(array->get(i)));
-    SetInternalReference(entry, i, array->get(i), array->OffsetOfElementAt(i));
+    SetInternalReference(entry, i, array->get(i),
+                         FixedArray::OffsetOfElementAt(i));
   }
 }
 
@@ -2651,6 +2650,10 @@ void V8HeapExplorer::ExtractDescriptorArrayReferences(
     HeapEntry* entry, Tagged<DescriptorArray> array) {
   SetInternalReference(entry, "enum_cache", array->enum_cache(),
                        offsetof(DescriptorArray, enum_cache_));
+#ifdef V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+  SetInternalReference(entry, "lookup_table", array->lookup_table(),
+                       offsetof(DescriptorArray, lookup_table_));
+#endif  // V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE
   MaybeObjectSlot start = MaybeObjectSlot(array->GetDescriptorSlot(0));
   MaybeObjectSlot end = MaybeObjectSlot(
       array->GetDescriptorSlot(array->number_of_all_descriptors()));
@@ -2685,7 +2688,7 @@ template <typename T>
 void V8HeapExplorer::ExtractWeakArrayReferences(int header_size,
                                                 HeapEntry* entry,
                                                 Tagged<T> array) {
-  const uint32_t array_len = array->ulength().value();
+  const uint32_t array_len = array->length().value();
   for (uint32_t i = 0; i < array_len; ++i) {
     Tagged<MaybeObject> object = array->get(i);
     Tagged<HeapObject> heap_object;
@@ -2731,7 +2734,7 @@ void V8HeapExplorer::ExtractPropertyReferences(Tagged<JSObject> js_obj,
         Cast<JSGlobalObject>(js_obj)->global_dictionary(kAcquireLoad);
     ReadOnlyRoots roots(isolate);
     for (InternalIndex i : dictionary->IterateEntries()) {
-      if (!dictionary->IsKey(roots, dictionary->KeyAt(i))) continue;
+      if (!GlobalDictionary::IsKey(roots, dictionary->KeyAt(i))) continue;
       Tagged<PropertyCell> cell = dictionary->CellAt(i);
       Tagged<Name> name = cell->name();
       Tagged<Object> value = cell->value();
@@ -2748,7 +2751,7 @@ void V8HeapExplorer::ExtractPropertyReferences(Tagged<JSObject> js_obj,
     ReadOnlyRoots roots(isolate);
     for (InternalIndex i : dictionary->IterateEntries()) {
       Tagged<Object> k = dictionary->KeyAt(i);
-      if (!dictionary->IsKey(roots, k)) continue;
+      if (!SwissNameDictionary::IsKey(roots, k)) continue;
       Tagged<Object> value = dictionary->ValueAt(i);
       PropertyDetails details = dictionary->DetailsAt(i);
       SetDataOrAccessorPropertyReference(details.kind(), entry, Cast<Name>(k),
@@ -2759,7 +2762,7 @@ void V8HeapExplorer::ExtractPropertyReferences(Tagged<JSObject> js_obj,
     ReadOnlyRoots roots(isolate);
     for (InternalIndex i : dictionary->IterateEntries()) {
       Tagged<Object> k = dictionary->KeyAt(i);
-      if (!dictionary->IsKey(roots, k)) continue;
+      if (!NameDictionary::IsKey(roots, k)) continue;
       Tagged<Object> value = dictionary->ValueAt(i);
       PropertyDetails details = dictionary->DetailsAt(i);
       SetDataOrAccessorPropertyReference(details.kind(), entry, Cast<Name>(k),
@@ -2790,9 +2793,9 @@ void V8HeapExplorer::ExtractElementReferences(Tagged<JSObject> js_obj,
   ReadOnlyRoots roots = GetReadOnlyRoots();
   if (js_obj->HasObjectElements()) {
     Tagged<FixedArray> elements = Cast<FixedArray>(js_obj->elements());
-    uint32_t length = IsJSArray(js_obj)
-                          ? Smi::ToUInt(Cast<JSArray>(js_obj)->length())
-                          : elements->ulength().value();
+    const uint32_t length = IsJSArray(js_obj)
+                                ? Smi::ToUInt(Cast<JSArray>(js_obj)->length())
+                                : elements->length().value();
     for (uint32_t i = 0; i < length; ++i) {
       if (!IsTheHole(elements->get(i))) {
         SetElementReference(entry, i, elements->get(i));
@@ -2802,7 +2805,7 @@ void V8HeapExplorer::ExtractElementReferences(Tagged<JSObject> js_obj,
     Tagged<NumberDictionary> dictionary = js_obj->element_dictionary();
     for (InternalIndex i : dictionary->IterateEntries()) {
       Tagged<Object> k = dictionary->KeyAt(i);
-      if (!dictionary->IsKey(roots, k)) continue;
+      if (!NumberDictionary::IsKey(roots, k)) continue;
       uint32_t index =
           static_cast<uint32_t>(Object::NumberValue(Cast<Number>(k)));
       SetElementReference(entry, index, dictionary->ValueAt(i));
@@ -3188,10 +3191,6 @@ bool V8HeapExplorer::IsEssentialObject(Tagged<Object> object) {
 
 bool V8HeapExplorer::IsEssentialHiddenReference(Tagged<Object> parent,
                                                 int field_offset) {
-  if (IsAllocationSite(parent) &&
-      field_offset == offsetof(AllocationSiteWithWeakNext, weak_next_)) {
-    return false;
-  }
   if (IsContext(parent) &&
       field_offset == Context::OffsetOfElementAt(Context::NEXT_CONTEXT_LINK)) {
     return false;
@@ -3448,7 +3447,7 @@ void V8HeapExplorer::RecursivelyTagConstantPool(Tagged<Object> obj,
     Tagged<FixedArray> arr = Cast<FixedArray>(obj);
     TagObject(arr, tag, type);
     if (recursion_limit <= 0) return;
-    uint32_t arr_len = arr->ulength().value();
+    const uint32_t arr_len = arr->length().value();
     for (uint32_t i = 0; i < arr_len; ++i) {
       RecursivelyTagConstantPool(arr->get(i), tag, type, recursion_limit);
     }
@@ -3456,7 +3455,7 @@ void V8HeapExplorer::RecursivelyTagConstantPool(Tagged<Object> obj,
     Tagged<TrustedFixedArray> arr = TrustedCast<TrustedFixedArray>(obj);
     TagObject(arr, tag, type, /*overwrite_existing_name=*/true);
     if (recursion_limit <= 0) return;
-    uint32_t arr_len = arr->ulength().value();
+    const uint32_t arr_len = arr->length().value();
     for (uint32_t i = 0; i < arr_len; ++i) {
       RecursivelyTagConstantPool(arr->get(i), tag, type, recursion_limit);
     }
@@ -3533,7 +3532,7 @@ void V8HeapExplorer::MakeNativeContextTagMap(
                                       NativeContextTagInfo{pair.second, ""});
       Tagged<FixedArray> cache =
           native_context->fast_template_instantiations_cache();
-      uint32_t cache_len = cache->ulength().value();
+      uint32_t cache_len = cache->length().value();
       for (uint32_t i = 0; i < cache_len; ++i) {
         Tagged<Object> element = cache->get(i);
         if (IsHeapObject(element) && !IsAnyHole(element)) {
@@ -3546,7 +3545,7 @@ void V8HeapExplorer::MakeNativeContextTagMap(
         }
       }
       cache = native_context->slow_template_instantiations_cache();
-      cache_len = cache->ulength().value();
+      cache_len = cache->length().value();
       for (uint32_t i = 0; i < cache_len; ++i) {
         Tagged<Object> element = cache->get(i);
         if (IsHeapObject(element) && !IsAnyHole(element)) {
@@ -3803,9 +3802,8 @@ bool NativeObjectsExplorer::IterateAndExtractReferences(
   // stale native addresses for live wrapper entries.
   heap_object_map_->ClearMergedNativeEntries();
 
-  CppGraphBuilder::Run(
-      *v8::internal::CppHeap::From(isolate_->heap()->cpp_heap()), generator_,
-      generator_->TakeCppHeapWrappers());
+  CppGraphBuilder::Run(*isolate_->heap()->cpp_heap(), generator_,
+                       generator_->TakeCppHeapWrappers());
 
   if (v8_flags.heap_profiler_use_embedder_graph &&
       snapshot_->profiler()->HasBuildEmbedderGraphCallback()) {

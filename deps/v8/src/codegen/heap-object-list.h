@@ -19,10 +19,6 @@
     IsConcatSpreadableProtector)                                              \
   V(MapIteratorProtector, map_iterator_protector, MapIteratorProtector)       \
   V(NoElementsProtector, no_elements_protector, NoElementsProtector)          \
-  V(MegaDOMProtector, mega_dom_protector, MegaDOMProtector)                   \
-  V(NumberStringNotRegexpLikeProtector,                                       \
-    number_string_not_regexp_like_protector,                                  \
-    NumberStringNotRegexpLikeProtector)                                       \
   V(PromiseResolveProtector, promise_resolve_protector,                       \
     PromiseResolveProtector)                                                  \
   V(PromiseSpeciesProtector, promise_species_protector,                       \
@@ -43,13 +39,11 @@
   V(rootIndexName, rootAccessorName, class_name##Map)
 
 #define HEAP_IMMUTABLE_IMMOVABLE_OBJECT_LIST(V)                              \
-  V(AllocationSiteWithoutWeakNextMap, allocation_site_without_weaknext_map,  \
-    AllocationSiteWithoutWeakNextMap)                                        \
-  V(AllocationSiteWithWeakNextMap, allocation_site_map, AllocationSiteMap)   \
   V(arguments_to_string, arguments_to_string, ArgumentsToString)             \
   V(ArrayListMap, array_list_map, ArrayListMap)                              \
   V(Array_string, Array_string, ArrayString)                                 \
   V(array_to_string, array_to_string, ArrayToString)                         \
+  V(BigIntMap, bigint_map, BigIntMap)                                        \
   V(BooleanMap, boolean_map, BooleanMap)                                     \
   V(boolean_to_string, boolean_to_string, BooleanToString)                   \
   V(class_fields_symbol, class_fields_symbol, ClassFieldsSymbol)             \
@@ -85,6 +79,8 @@
   V(has_instance_symbol, has_instance_symbol, HasInstanceSymbol)             \
   V(has_string, has_string, HasString)                                       \
   V(Infinity_string, Infinity_string, InfinityString)                        \
+  V(InternalizedOneByteStringMap, internalized_one_byte_string_map,          \
+    InternalizedOneByteStringMap)                                            \
   V(is_concat_spreadable_symbol, is_concat_spreadable_symbol,                \
     IsConcatSpreadableSymbol)                                                \
   V(Iterator_string, Iterator_string, IteratorString)                        \
@@ -96,7 +92,6 @@
   V(ManyClosuresCellMap, many_closures_cell_map, ManyClosuresCellMap)        \
   V(match_symbol, match_symbol, MatchSymbol)                                 \
   V(megamorphic_symbol, megamorphic_symbol, MegamorphicSymbol)               \
-  V(mega_dom_symbol, mega_dom_symbol, MegaDOMSymbol)                         \
   V(message_string, message_string, MessageString)                           \
   V(minus_Infinity_string, minus_Infinity_string, MinusInfinityString)       \
   V(MinusZeroValue, minus_zero_value, MinusZero)                             \
