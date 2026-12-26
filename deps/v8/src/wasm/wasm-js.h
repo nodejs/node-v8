@@ -9,10 +9,14 @@
 #error This header should only be included if WebAssembly is enabled.
 #endif  // !V8_ENABLE_WEBASSEMBLY
 
+#include <cmath>
+#include <concepts>
+#include <limits>
 #include <memory>
 
 #include "include/v8-wasm.h"
 #include "src/common/globals.h"
+#include "src/flags/flags.h"
 #include "src/wasm/wasm-features.h"
 
 namespace v8 {
@@ -34,6 +38,17 @@ V8_EXPORT_PRIVATE std::unique_ptr<WasmStreaming> StartStreamingForTesting(
 V8_EXPORT_PRIVATE CompileTimeImports
 CompileTimeImportsFromOptions(const v8::WasmModuleObject::CompileOptions&);
 
+// Canonicalize NaN bit patterns crossing from JS into Wasm for differential
+// fuzzing (crbug.com/597906360).
+template <std::floating_point T>
+inline T CanonicalizeNaNForFuzzing(T value) {
+  if (V8_UNLIKELY(v8_flags.correctness_fuzzer_suppressions &&
+                  std::isnan(value))) {
+    return std::numeric_limits<T>::quiet_NaN();
+  }
+  return value;
+}
+
 #define WASM_JS_EXTERNAL_REFERENCE_LIST(V) \
   V(WebAssemblyCompile)                    \
   V(WebAssemblyExceptionGetArg)            \
@@ -54,6 +69,7 @@ CompileTimeImportsFromOptions(const v8::WasmModuleObject::CompileOptions&);
   V(WebAssemblyModuleCustomSections)       \
   V(WebAssemblyModuleExports)              \
   V(WebAssemblyModuleImports)              \
+  V(WebAssemblyPromising)                  \
   V(WebAssemblyTableGet)                   \
   V(WebAssemblyTableGetLength)             \
   V(WebAssemblyTableGrow)                  \

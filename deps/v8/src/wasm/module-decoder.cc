@@ -4,6 +4,8 @@
 
 #include "src/wasm/module-decoder.h"
 
+#include <algorithm>
+
 #include "src/base/unique-array.h"
 #include "src/execution/isolate-inl.h"
 #include "src/logging/counters.h"
@@ -64,8 +66,6 @@ const char* SectionName(SectionCode code) {
       return kExternalDebugInfoString;
     case kBuildIdSectionCode:
       return kBuildIdString;
-    case kInstTraceSectionCode:
-      return kInstTraceString;
     case kBranchHintsSectionCode:
       return kBranchHintsString;
     case kCompilationPrioritySectionCode:
@@ -101,9 +101,8 @@ ModuleResult DecodeWasmModule(
     DelayedCounterUpdates* delayed_counters,
     std::optional<v8::metrics::WasmModuleDecoded>* metrics_event,
     DecodingMethod decoding_method, WasmDetectedFeatures* detected_features) {
-  auto module_size_histogram = &Counters::wasm_wasm_module_size_bytes;
   static_assert(kV8MaxWasmModuleSize < kMaxInt);
-  delayed_counters->AddSample(module_size_histogram,
+  delayed_counters->AddSample(&Counters::wasm_module_size_bytes,
                               static_cast<int>(wire_bytes.size()));
 
   base::TimeTicks start;
@@ -112,9 +111,9 @@ ModuleResult DecodeWasmModule(
   ModuleResult result = DecodeWasmModule(enabled_features, wire_bytes,
                                          validate_functions, detected_features);
   if (result.ok()) {
-    auto histogram = &Counters::wasm_functions_per_wasm_module;
     delayed_counters->AddSample(
-        histogram, static_cast<int>(result.value()->num_declared_functions));
+        &Counters::wasm_functions_per_module,
+        static_cast<int>(result.value()->num_defined_functions));
   }
 
   // Record event metrics.
@@ -127,7 +126,7 @@ ModuleResult DecodeWasmModule(
       .success = result.ok(),
       .module_size_in_bytes = wire_bytes.size(),
       .function_count =
-          result.ok() ? result.value()->num_declared_functions : 0});
+          result.ok() ? result.value()->num_defined_functions : 0});
   if (!start.IsNull()) {
     base::TimeDelta duration = base::TimeTicks::Now() - start;
     (*metrics_event)->wall_clock_duration_in_us = duration.InMicroseconds();
@@ -460,7 +459,7 @@ class ValidateFunctionsTask : public JobTask {
         module_(module),
         enabled_features_(enabled_features),
         next_function_(module->num_imported_functions),
-        after_last_function_(next_function_ + module->num_declared_functions),
+        after_last_function_(next_function_ + module->num_defined_functions),
         error_out_(error_out),
         detected_features_(detected_features) {
     DCHECK(!error_out->has_error());
@@ -472,48 +471,78 @@ class ValidateFunctionsTask : public JobTask {
 
     WasmDetectedFeatures detected_features;
     Zone zone(GetWasmEngine()->allocator(), "Wasm ValidateFunctionsTask");
+    ValidationScratch scratch;
     do {
-      // Get the index of the next function to validate.
+      // Claim a dynamic batch of functions per atomic op: larger batches while
+      // plenty of work remains reduce contention on {next_function_} and
+      // {ShouldYield} polling, while tapering down to 1 near the tail (and for
+      // small modules) avoids leaving other workers idle.
       // {fetch_add} might overrun {after_last_function_} by a bit. Since the
       // number of functions is limited to a value much smaller than the
       // integer range, overflow is near impossible to happen.
       static_assert(kV8MaxWasmTotalFunctions < kMaxInt / 2);
-      int func_index = next_function_.fetch_add(1, std::memory_order_relaxed);
-      if (V8_UNLIKELY(func_index >= after_last_function_)) {
+      int approx_remaining =
+          after_last_function_ - next_function_.load(std::memory_order_relaxed);
+      if (V8_UNLIKELY(approx_remaining <= 0)) {
         UpdateDetectedFeatures(detected_features);
         return;
       }
-      DCHECK_LE(0, func_index);
-
-      zone.Reset();
-      if (!ValidateFunction(func_index, &zone, &detected_features)) {
-        // No need to validate any more functions.
-        next_function_.store(after_last_function_, std::memory_order_relaxed);
+      int batch_size = std::clamp(approx_remaining / 32, 1, kMaxBatchSize);
+      int batch_start =
+          next_function_.fetch_add(batch_size, std::memory_order_relaxed);
+      if (V8_UNLIKELY(batch_start >= after_last_function_)) {
+        UpdateDetectedFeatures(detected_features);
         return;
+      }
+      DCHECK_LE(0, batch_start);
+      int batch_end = std::min(batch_start + batch_size, after_last_function_);
+
+      for (int func_index = batch_start; func_index < batch_end; ++func_index) {
+        scratch.MaybeResetZone(&zone, kMaxRetainedZoneSize);
+        WasmDetectedFeatures per_function_detected_features;
+        if (V8_UNLIKELY(!ValidateFunction(func_index, &zone, &scratch,
+                                          &per_function_detected_features))) {
+          // No need to validate any more functions.
+          next_function_.store(after_last_function_, std::memory_order_relaxed);
+          return;
+        }
+        detected_features |= per_function_detected_features;
       }
     } while (!delegate->ShouldYield());
     UpdateDetectedFeatures(detected_features);
   }
 
-  size_t GetMaxConcurrency(size_t /* worker_count */) const override {
+  size_t GetMaxConcurrency(size_t worker_count) const override {
     int next_func = next_function_.load(std::memory_order_relaxed);
-    return std::max(0, after_last_function_ - next_func);
+    size_t remaining =
+        static_cast<size_t>(std::max(0, after_last_function_ - next_func));
+    // Include active {worker_count} for in-flight batches (matching
+    // {ValidateFunctionsStreamingJob}), capped at the total number of
+    // functions since dynamic batching tapers down to 1 function per worker.
+    return std::min(worker_count + remaining,
+                    static_cast<size_t>(module_->num_defined_functions));
   }
 
  private:
-  bool ValidateFunction(int func_index, Zone* zone,
+  static constexpr int kMaxBatchSize = 16;
+  static constexpr size_t kMaxRetainedZoneSize = 64 * KB;
+
+  bool ValidateFunction(int func_index, Zone* zone, ValidationScratch* scratch,
                         WasmDetectedFeatures* detected_features) {
     const WasmFunction& function = module_->functions[func_index];
     DCHECK_LT(0, function.code.offset());
     FunctionBody body{function.sig, function.code.offset(),
                       wire_bytes_.begin() + function.code.offset(),
                       wire_bytes_.begin() + function.code.end_offset()};
-    DecodeResult validation_result = ValidateFunctionBody(
-        zone, enabled_features_, module_, detected_features, body);
+    FunctionBodyHints hints;
+    DecodeResult validation_result =
+        ValidateFunctionBody(zone, enabled_features_, module_,
+                             detected_features, body, &hints, scratch);
     if (V8_UNLIKELY(validation_result.failed())) {
       SetError(func_index, std::move(validation_result).error());
       return false;
     }
+    function.set_hints(hints);
     return true;
   }
 
@@ -554,8 +583,8 @@ WasmError ValidateFunctions(const WasmModule* module,
                             base::Vector<const uint8_t> wire_bytes,
                             WasmDetectedFeatures* detected_features_out) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
-              "wasm.ValidateFunctions", "num_declared_functions",
-              module->num_declared_functions);
+              "wasm.ValidateFunctions", "num_defined_functions",
+              module->num_defined_functions);
 
   class NeverYieldDelegate final : public JobDelegate {
    public:
@@ -590,6 +619,23 @@ WasmError ValidateFunctions(const WasmModule* module,
   return validation_error;
 }
 
+WasmError ValidateDetectedFeatures(WasmDetectedFeatures detected_features) {
+  if (v8_flags.wasm_allow_mixed_eh_for_testing) return {};
+  WasmDetectedFeatures incompatible =
+      detected_features.LegacyEHIncompatibleFeatures();
+  if (V8_LIKELY(incompatible.empty())) return {};
+  if (incompatible.has_exnref()) {
+    return WasmError(
+        0,
+        "module uses a mix of legacy and new exception handling instructions");
+  }
+  WasmDetectedFeature first_feature = static_cast<WasmDetectedFeature>(
+      base::bits::CountTrailingZerosNonZero(incompatible.ToIntegral()));
+  return WasmError(0,
+                   "legacy exception handling cannot be used with feature '%s'",
+                   name(first_feature));
+}
+
 WasmError GetWasmErrorWithName(base::Vector<const uint8_t> wire_bytes,
                                int func_index, const WasmModule* module,
                                WasmError error) {
@@ -609,6 +655,7 @@ WasmError GetWasmErrorWithName(base::Vector<const uint8_t> wire_bytes,
 DecodedNameSection::DecodedNameSection(base::Vector<const uint8_t> wire_bytes,
                                        WireBytesRef name_section) {
   if (name_section.is_empty()) return;  // No name section.
+  DCHECK(ModuleWireBytes(wire_bytes).BoundsCheck(name_section));
   Decoder decoder(wire_bytes.begin() + name_section.offset(),
                   wire_bytes.begin() + name_section.end_offset(),
                   name_section.offset());

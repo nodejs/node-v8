@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
+
 #include "src/base/bits.h"
 #include "src/base/logging.h"
 #include "src/codegen/assembler-inl.h"
@@ -98,28 +100,44 @@ struct ExtendingLoadMatcher {
     // When loading a 64-bit value and shifting by 32, we should
     // just load and sign-extend the interesting 4 bytes instead.
     // This happens, for example, when we're loading and untagging SMIs.
-    const Operation& lhs = selector_->Get(shift.left());
     int64_t constant_rhs;
-
-    if (lhs.Is<LoadOp>() &&
-        selector_->MatchIntegralWord64Constant(shift.right(), &constant_rhs) &&
-        constant_rhs == 32 && selector_->CanCover(node, shift.left())) {
-      RiscvOperandGenerator g(selector_);
-      const LoadOp& load = lhs.Cast<LoadOp>();
-      base_ = load.base();
-      opcode_ = kRiscvLw;
-      if (load.index().has_value()) {
-        int64_t index_constant;
-        if (selector_->MatchIntegralWord64Constant(load.index().value(),
-                                                   &index_constant)) {
-          DCHECK_EQ(load.element_size_log2, 0);
-          immediate_ = index_constant + 4;
-          matches_ = g.CanBeImmediate(immediate_, kRiscvLw);
-        }
-      } else {
-        immediate_ = load.offset + 4;
+    if (!selector_->MatchIntegralWord64Constant(shift.right(), &constant_rhs) ||
+        constant_rhs != 32 || !selector_->CanCover(node, shift.left())) {
+      return;
+    }
+    OpIndex load_index = shift.left();
+    // The Smi is usually loaded as a tagged value and cast to a word before it
+    // is shifted.
+    if (const TaggedBitcastOp* bitcast =
+            selector_->Get(load_index).TryCast<TaggedBitcastOp>()) {
+      if (bitcast->from != RegisterRepresentation::Tagged() ||
+          bitcast->to != RegisterRepresentation::Word64() ||
+          !selector_->CanCover(load_index, bitcast->input())) {
+        return;
+      }
+      load_index = bitcast->input();
+    }
+    const LoadOp* load = selector_->Get(load_index).TryCast<LoadOp>();
+    // The upper half is only at offset 4 if the load reads all 8 bytes, which
+    // a compressed tagged load does not.
+    if (load == nullptr || load->loaded_rep.SizeInBytes() != 8 ||
+        load->kind.is_atomic() || load->kind.with_trap_handler) {
+      return;
+    }
+    RiscvOperandGenerator g(selector_);
+    base_ = load->base();
+    opcode_ = kRiscvLw;
+    if (load->index().has_value()) {
+      int64_t index_constant;
+      if (selector_->MatchIntegralWord64Constant(load->index().value(),
+                                                 &index_constant)) {
+        DCHECK_EQ(load->element_size_log2, 0);
+        immediate_ = index_constant + 4;
         matches_ = g.CanBeImmediate(immediate_, kRiscvLw);
       }
+    } else {
+      immediate_ = load->offset + 4;
+      matches_ = g.CanBeImmediate(immediate_, kRiscvLw);
     }
   }
 };
@@ -136,7 +154,7 @@ bool TryEmitExtendingLoad(InstructionSelector* selector, OpIndex node,
     DCHECK(is_int32(m.immediate()));
     inputs[1] = g.TempImmediate(static_cast<int32_t>(m.immediate()));
     InstructionOperand outputs[] = {g.DefineAsRegister(output_node)};
-    selector->Emit(opcode, arraysize(outputs), outputs, arraysize(inputs),
+    selector->Emit(opcode, std::size(outputs), outputs, std::size(inputs),
                    inputs);
     return true;
   }
@@ -157,54 +175,95 @@ static InstructionCode GetShxaddCode(int64_t shift) {
   UNREACHABLE();
 }
 
-static void EmitInstrToFoldImpl(InstructionSelector* selector,
-                                InstructionCode addr_opcode,
-                                InstructionCode opcode, OpIndex addr_left_node,
-                                OpIndex base, InstructionOperand output,
-                                OpIndex value, InstructionOperand imm,
-                                bool read) {
+// The Zba instructions add.uw and sh[123]add.uw zero-extend the low 32 bits of
+// their first operand. If {*node} is a ChangeUint32ToUint64, replaces {*node}
+// with the input of the change and {*opcode}, an Add64 or Sh[123]add with
+// {*node} as its first operand, with its .uw form. This does not require the
+// change to be covered: it does not need to be emitted at all if all of its
+// uses are folded this way.
+static bool TryMatchZeroExtendedOperand(InstructionSelector* selector,
+                                        OpIndex* node,
+                                        InstructionCode* opcode) {
+  if (!CpuFeatures::IsSupported(ZBA)) return false;
+  const Operation& op = selector->Get(*node);
+  if (!op.Is<Opmask::kChangeUint32ToUint64>()) return false;
+  switch (*opcode) {
+    case kRiscvAdd64:
+      *opcode = kRiscvAddUw;
+      break;
+    case kRiscvSh1add:
+      *opcode = kRiscvSh1addUw;
+      break;
+    case kRiscvSh2add:
+      *opcode = kRiscvSh2addUw;
+      break;
+    case kRiscvSh3add:
+      *opcode = kRiscvSh3addUw;
+      break;
+    default:
+      UNREACHABLE();
+  }
+  *node = op.input(0);
+  return true;
+}
+
+// Returns the emitted load/store instruction.
+static Instruction* EmitInstrToFoldImpl(InstructionSelector* selector,
+                                        InstructionCode addr_opcode,
+                                        InstructionCode opcode,
+                                        OpIndex addr_left_node, OpIndex base,
+                                        InstructionOperand output,
+                                        OpIndex value, InstructionOperand imm,
+                                        bool read) {
   RiscvOperandGenerator g(selector);
 
   InstructionOperand addr_reg = g.TempRegister();
+  TryMatchZeroExtendedOperand(selector, &addr_left_node, &addr_opcode);
 
   selector->Emit(addr_opcode | AddressingModeField::encode(kMode_None),
                  addr_reg, g.UseRegister(addr_left_node), g.UseRegister(base));
   if (read) {
-    selector->Emit(opcode | AddressingModeField::encode(kMode_MRI), output,
-                   addr_reg, imm);
+    return selector->Emit(opcode | AddressingModeField::encode(kMode_MRI),
+                          output, addr_reg, imm);
   } else {
-    selector->Emit(opcode | AddressingModeField::encode(kMode_MRI), output,
-                   g.UseRegisterOrImmediateZero(value), addr_reg, imm);
+    return selector->Emit(opcode | AddressingModeField::encode(kMode_MRI),
+                          output, g.UseRegisterOrImmediateZero(value), addr_reg,
+                          imm);
   }
 }
 
-static void EmitInstrToFold(InstructionSelector* selector,
-                            InstructionCode addr_opcode, InstructionCode opcode,
-                            OpIndex addr_left_node, OpIndex base,
-                            InstructionOperand output, OpIndex value,
-                            int32_t imm, bool read) {
+static Instruction* EmitInstrToFold(InstructionSelector* selector,
+                                    InstructionCode addr_opcode,
+                                    InstructionCode opcode,
+                                    OpIndex addr_left_node, OpIndex base,
+                                    InstructionOperand output, OpIndex value,
+                                    int32_t imm, bool read) {
   RiscvOperandGenerator g(selector);
-  EmitInstrToFoldImpl(selector, addr_opcode, opcode, addr_left_node, base,
-                      output, value, g.TempImmediate(imm), read);
+  return EmitInstrToFoldImpl(selector, addr_opcode, opcode, addr_left_node,
+                             base, output, value, g.TempImmediate(imm), read);
 }
 
-static void EmitInstrToFold(InstructionSelector* selector,
-                            InstructionCode addr_opcode, InstructionCode opcode,
-                            OpIndex addr_left_node, OpIndex base,
-                            InstructionOperand output, OpIndex value,
-                            OpIndex index, bool read) {
+static Instruction* EmitInstrToFold(InstructionSelector* selector,
+                                    InstructionCode addr_opcode,
+                                    InstructionCode opcode,
+                                    OpIndex addr_left_node, OpIndex base,
+                                    InstructionOperand output, OpIndex value,
+                                    OpIndex index, bool read) {
   RiscvOperandGenerator g(selector);
-  EmitInstrToFoldImpl(selector, addr_opcode, opcode, addr_left_node, base,
-                      output, value, g.UseImmediate(index), read);
+  return EmitInstrToFoldImpl(selector, addr_opcode, opcode, addr_left_node,
+                             base, output, value, g.UseImmediate(index), read);
 }
 
 // TODO(zhijin): Refactoring is needed to make the function's implementation
 // match its name. The bailout path in case 2 does not use the shxadd
 // instruction.
-static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
-                                 InstructionCode opcode, OpIndex base,
-                                 OpIndex index, InstructionOperand output,
-                                 OpIndex value, bool read) {
+// Returns the emitted load/store instruction, or nullptr if nothing was
+// folded.
+static Instruction* TryFoldLoadStoreImpl(InstructionSelector* selector,
+                                         OpIndex node, InstructionCode opcode,
+                                         OpIndex base, OpIndex index,
+                                         InstructionOperand output,
+                                         OpIndex value, bool read) {
   RiscvOperandGenerator g(selector);
 
   const Operation& base_op = selector->Get(base);
@@ -230,18 +289,18 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
       const Operation& shift_rhs = selector->Get(shift_op.right());
 
       if (!shift_rhs.Is<Opmask::kWord32Constant>()) {
-        return false;
+        return nullptr;
       }
 
       // The optimization is less beneficial if 'base' has additional uses.
       if (!selector->CanCover(base, bin_right_idx) ||
           !selector->CanCover(node, base)) {
-        return false;
+        return nullptr;
       }
 
       int64_t shift_by = shift_rhs.Cast<ConstantOp>().signed_integral();
       if (!base::IsInRange(shift_by, 1, 3)) {
-        return false;
+        return nullptr;
       }
 
       //
@@ -267,10 +326,9 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
       //          output = Load(base', index)
       //              t3 = Load(t1, 8)
       //
-      EmitInstrToFold(selector, GetShxaddCode(shift_by), opcode,
-                      shift_op.left(), bin_left_idx, output, value, index,
-                      read);
-      return true;
+      return EmitInstrToFold(selector, GetShxaddCode(shift_by), opcode,
+                             shift_op.left(), bin_left_idx, output, value,
+                             index, read);
     } else if (!index_is_imm && (bin_rhs_op.Is<Opmask::kWord32Constant>() ||
                                  bin_rhs_op.Is<Opmask::kWord64Constant>())) {
       // *(base + (x + imm)) -> *((x + base) + imm), or
@@ -279,7 +337,7 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
       // The range of offset in load instruction is -2048~2047.
       if (!base::IsInRange(constant, -2048, 2047) ||
           !selector->CanCover(node, index)) {
-        return false;
+        return nullptr;
       }
 
       int32_t imm = static_cast<int32_t>(constant);
@@ -314,9 +372,8 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
         //          output = Load(base', index')
         //             t3  = Load(t1, 15)
         //
-        EmitInstrToFold(selector, kRiscvAdd64, opcode, bin_left_idx, base,
-                        output, value, imm, read);
-        return true;
+        return EmitInstrToFold(selector, kRiscvAdd64, opcode, bin_left_idx,
+                               base, output, value, imm, read);
       }
 
       const Operation& shift_rhs = selector->Get(bin_lhs_op.input(1));
@@ -351,16 +408,14 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
           //         output = Load(base', index')
           //             t3 = Load(t1, 15)
           //
-          EmitInstrToFold(selector, GetShxaddCode(shift_by), opcode,
-                          bin_lhs_op.input(0), base, output, value, imm, read);
-
-          return true;
+          return EmitInstrToFold(selector, GetShxaddCode(shift_by), opcode,
+                                 bin_lhs_op.input(0), base, output, value, imm,
+                                 read);
         }
       }
       // Like case 2.
-      EmitInstrToFold(selector, kRiscvAdd64, opcode, bin_left_idx, base, output,
-                      value, imm, read);
-      return true;
+      return EmitInstrToFold(selector, kRiscvAdd64, opcode, bin_left_idx, base,
+                             output, value, imm, read);
     }
   } else if (!index_is_imm && index_op.Is<Opmask::kWord64ShiftLeft>() &&
              CpuFeatures::IsSupported(ZBA)) {
@@ -370,16 +425,16 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
     const Operation& shift_rhs = selector->Get(shift_op.right());
 
     if (!shift_rhs.Is<Opmask::kWord32Constant>()) {
-      return false;
+      return nullptr;
     }
 
     if (!selector->CanCover(node, index)) {
-      return false;
+      return nullptr;
     }
 
     int64_t shift_by = shift_rhs.Cast<ConstantOp>().signed_integral();
     if (!base::IsInRange(shift_by, 1, 3)) {
-      return false;
+      return nullptr;
     }
 
     //
@@ -403,16 +458,16 @@ static bool TryFoldLoadStoreImpl(InstructionSelector* selector, OpIndex node,
     //       output = Load(addr, 0)
     //           t3 = Load(t1, 0)
     //
-    EmitInstrToFold(selector, GetShxaddCode(shift_by), opcode, shift_op.left(),
-                    base, output, value, 0, read);
-    return true;
+    return EmitInstrToFold(selector, GetShxaddCode(shift_by), opcode,
+                           shift_op.left(), base, output, value, 0, read);
   }
-  return false;
+  return nullptr;
 }
 
-static bool TryFoldLoad(InstructionSelector* selector, OpIndex node,
-                        InstructionCode opcode, OpIndex base, OpIndex index,
-                        OpIndex output) {
+// Returns the emitted load instruction, or nullptr if nothing was folded.
+static Instruction* TryFoldLoad(InstructionSelector* selector, OpIndex node,
+                                InstructionCode opcode, OpIndex base,
+                                OpIndex index, OpIndex output) {
   RiscvOperandGenerator g(selector);
   return TryFoldLoadStoreImpl(
       selector, node, opcode, base, index,
@@ -423,11 +478,12 @@ static bool TryFoldStore(InstructionSelector* selector, OpIndex node,
                          InstructionCode opcode, OpIndex base, OpIndex index,
                          InstructionOperand output, OpIndex value) {
   return TryFoldLoadStoreImpl(selector, node, opcode, base, index, output,
-                              value, false);
+                              value, false) != nullptr;
 }
 
-void EmitLoad(InstructionSelector* selector, OpIndex node,
-              InstructionCode opcode, OpIndex output = OpIndex()) {
+// Returns the emitted load instruction.
+Instruction* EmitLoad(InstructionSelector* selector, OpIndex node,
+                      InstructionCode opcode, OpIndex output = OpIndex()) {
   RiscvOperandGenerator g(selector);
 
   const Operation& op = selector->Get(node);
@@ -465,8 +521,7 @@ void EmitLoad(InstructionSelector* selector, OpIndex node,
       if (is_int32(delta)) {
         inputs[0] = g.UseImmediate(static_cast<int32_t>(delta));
         opcode |= AddressingModeField::encode(kMode_Root);
-        selector->Emit(opcode, 1, &output_op, input_count, inputs);
-        return;
+        return selector->Emit(opcode, 1, &output_op, input_count, inputs);
       }
     }
   }
@@ -476,26 +531,28 @@ void EmitLoad(InstructionSelector* selector, OpIndex node,
     input_count = 1;
     inputs[0] = g.UseImmediate64(index_constant);
     opcode |= AddressingModeField::encode(kMode_Root);
-    selector->Emit(opcode, 1, &output_op, input_count, inputs);
-    return;
+    return selector->Emit(opcode, 1, &output_op, input_count, inputs);
   }
 
-  if (TryFoldLoad(selector, node, opcode, base, index, output)) {
-    return;
+  if (Instruction* folded =
+          TryFoldLoad(selector, node, opcode, base, index, output)) {
+    return folded;
   }
 
   if (g.CanBeImmediate(index, opcode)) {
-    selector->Emit(opcode | AddressingModeField::encode(kMode_MRI),
-                   g.DefineAsRegister(output.valid() ? output : node),
-                   g.UseRegister(base), g.UseImmediate(index));
+    return selector->Emit(opcode | AddressingModeField::encode(kMode_MRI),
+                          g.DefineAsRegister(output.valid() ? output : node),
+                          g.UseRegister(base), g.UseImmediate(index));
   } else {
     InstructionOperand addr_reg = g.TempRegister();
-    selector->Emit(kRiscvAdd64 | AddressingModeField::encode(kMode_None),
+    InstructionCode add_opcode = kRiscvAdd64;
+    TryMatchZeroExtendedOperand(selector, &index, &add_opcode);
+    selector->Emit(add_opcode | AddressingModeField::encode(kMode_None),
                    addr_reg, g.UseRegister(index), g.UseRegister(base));
     // Emit desired load opcode, using temp addr_reg.
-    selector->Emit(opcode | AddressingModeField::encode(kMode_MRI),
-                   g.DefineAsRegister(output.valid() ? output : node), addr_reg,
-                   g.TempImmediate(0));
+    return selector->Emit(opcode | AddressingModeField::encode(kMode_MRI),
+                          g.DefineAsRegister(output.valid() ? output : node),
+                          addr_reg, g.TempImmediate(0));
   }
 }
 
@@ -644,7 +701,7 @@ ArchOpcode GetLoadOpcode(MemoryRepresentation loaded_rep,
       return kRiscvLd;
     case MemoryRepresentation::ProtectedPointer():
       CHECK(V8_ENABLE_SANDBOX_BOOL);
-      return kRiscvLoadDecompressTrapping;
+      return kRiscvLoadDecompressProtected;
     case MemoryRepresentation::TrustedPointer():
       // Only LoadTrustedPointer uses this representation.
       UNREACHABLE();
@@ -732,7 +789,9 @@ void InstructionSelector::VisitStore(OpIndex node) {
   // TODO(riscv): I guess this could be done in a better way.
   if (write_barrier_kind != kNoWriteBarrier &&
       V8_LIKELY(!v8_flags.disable_write_barriers)) {
-    DCHECK(CanBeTaggedOrCompressedOrTrustedPointer(rep));
+    DCHECK(CanBeTaggedOrCompressedOrTrustedPointer(rep) ||
+           (write_barrier_kind == kSkippedWriteBarrier &&
+            rep == MachineRepresentation::kTaggedSigned));
     InstructionOperand inputs[4];
     InstructionCode code;
     size_t input_count = 0;
@@ -742,7 +801,7 @@ void InstructionSelector::VisitStore(OpIndex node) {
                                 : g.UseUniqueRegister(index);
     inputs[input_count++] = g.UseUniqueRegister(value);
     InstructionOperand temps[] = {g.TempRegister(), g.TempRegister()};
-    size_t const temp_count = arraysize(temps);
+    size_t const temp_count = std::size(temps);
 
     if (rep == MachineRepresentation::kTrustedPointer) {
       DCHECK(write_barrier_kind == kTrustedPointerWriteBarrier ||
@@ -757,6 +816,8 @@ void InstructionSelector::VisitStore(OpIndex node) {
       inputs[input_count++] = g.UseImmediate64(static_cast<int64_t>(tag));
     } else if (write_barrier_kind == kSkippedWriteBarrier) {
       code = kArchStoreSkippedWriteBarrier;
+      code |=
+          CheckSmiField::encode(rep == MachineRepresentation::kTaggedSigned);
     } else {
       RecordWriteMode record_write_mode =
           WriteBarrierKindToRecordWriteMode(write_barrier_kind);
@@ -801,7 +862,9 @@ void InstructionSelector::VisitStore(OpIndex node) {
          g.UseImmediate(index));
   } else {
     InstructionOperand addr_reg = g.TempRegister();
-    Emit(kRiscvAdd64 | AddressingModeField::encode(kMode_None), addr_reg,
+    InstructionCode add_opcode = kRiscvAdd64;
+    TryMatchZeroExtendedOperand(this, &index, &add_opcode);
+    Emit(add_opcode | AddressingModeField::encode(kMode_None), addr_reg,
          g.UseRegister(index), g.UseRegister(base));
     // Emit desired store opcode, using temp addr_reg.
     Emit(code | AddressingModeField::encode(kMode_MRI), g.NoOutput(),
@@ -1003,10 +1066,12 @@ bool TryEmitShxadd(InstructionSelector* selector, OpIndex add, OpIndex lhs,
       int64_t shift_by = shift_rhs.Cast<ConstantOp>().signed_integral();
       if (base::IsInRange(shift_by, 1, 3)) {
         RiscvOperandGenerator g(selector);
-        selector->Emit(
-            GetShxaddCode(shift_by) | AddressingModeField::encode(kMode_None),
-            g.UseRegister(add), g.UseRegister(shift_op.left()),
-            g.UseRegister(rhs));
+        InstructionCode opcode = GetShxaddCode(shift_by);
+        OpIndex shifted = shift_op.left();
+        TryMatchZeroExtendedOperand(selector, &shifted, &opcode);
+        selector->Emit(opcode | AddressingModeField::encode(kMode_None),
+                       g.UseRegister(add), g.UseRegister(shifted),
+                       g.UseRegister(rhs));
         return true;
       }
     }
@@ -1022,6 +1087,22 @@ void InstructionSelector::VisitInt64Add(OpIndex node) {
   if (TryEmitShxadd(this, node, left, right) ||
       TryEmitShxadd(this, node, right, left)) {
     return;
+  }
+  // Fold a zero-extension of one of the operands into an add.uw, unless the
+  // other operand is an immediate.
+  RiscvOperandGenerator g(this);
+  if (!g.CanBeImmediate(right, kRiscvAdd64) &&
+      !g.CanBeImmediate(left, kRiscvAdd64)) {
+    InstructionCode opcode = kRiscvAdd64;
+    if (!TryMatchZeroExtendedOperand(this, &left, &opcode)) {
+      std::swap(left, right);
+    }
+    if (opcode == kRiscvAddUw ||
+        TryMatchZeroExtendedOperand(this, &left, &opcode)) {
+      Emit(opcode, g.DefineAsRegister(node), g.UseRegister(left),
+           g.UseRegister(right));
+      return;
+    }
   }
   VisitBinop<Int64BinopMatcher>(this, node, kRiscvAdd64, true, kRiscvAdd64);
 }
@@ -1573,15 +1654,47 @@ void InstructionSelector::VisitChangeInt32ToInt64(OpIndex node) {
 }
 
 void InstructionSelector::VisitChangeUint32ToUint64(OpIndex node) {
-  RiscvOperandGenerator g(this);
-  const Operation& op = this->Get(node);
-  DCHECK_EQ(op.input_count, 1);
-  OpIndex value = op.input(0);
-  if (ZeroExtendsWord32ToWord64(value)) {
-    Emit(kArchNop, g.DefineSameAsFirst(node), g.Use(value));
+  const ChangeOp& change_op = this->Get(node).template Cast<ChangeOp>();
+  OpIndex input = change_op.input();
+  const Operation& input_op = this->Get(input);
+  if (input_op.Is<LoadOp>() && CanCover(node, input)) {
+    LoadView load = this->load_view(input);
+    LoadRepresentation load_rep = load.loaded_rep();
+    // An atomic load must keep its own opcode (and fences), so it cannot be
+    // replaced by a plain Lwu. CanCover above already ensures that the load
+    // has no other value users; CanCoverTrappingLoad additionally ensures
+    // that no trapping, control-flow or required_when_unused operation lies
+    // between the load and {node}, so fusing the load cannot reorder traps.
+    if (!load.is_atomic() &&
+        load_rep.representation() == MachineRepresentation::kWord32 &&
+        (!load.is_trapping() || CanCoverTrappingLoad(node, input))) {
+      // Merge the zero-extension into the load: Lwu already zero-extends.
+      // The loaded value is the same regardless of the signedness of the
+      // load representation.
+      InstructionCode opcode = kRiscvLwu;
+      if (load.is_trapping()) {
+        // The load is now emitted for {node}, so {node} becomes the trapping
+        // instruction and the original load can be dropped if unused.
+        opcode |= AccessModeField::encode(kMemoryAccessTrapping);
+        SetTrappingLoadToRemove(input);
+      }
+      Instruction* load_instr = EmitLoad(this, input, opcode, node);
+      if (load.is_trapping()) {
+        // Attach the original load's source position to the fused load so an
+        // out-of-bounds trap reports the load's Wasm bytecode offset. This runs
+        // before FinishEmittedInstructions, and SetSourcePosition keeps the
+        // first inserted entry.
+        UpdateSourcePosition(load_instr, input);
+      }
+      return;
+    }
+  }
+  if (ZeroExtendsWord32ToWord64(input)) {
+    EmitIdentity(node);
     return;
   }
-  Emit(kRiscvZeroExtendWord, g.DefineAsRegister(node), g.UseRegister(value));
+  RiscvOperandGenerator g(this);
+  Emit(kRiscvZeroExtendWord, g.DefineAsRegister(node), g.UseRegister(input));
 }
 
 bool InstructionSelector::ZeroExtendsWord32ToWord64NoPhis(OpIndex node) {
@@ -1599,7 +1712,11 @@ bool InstructionSelector::ZeroExtendsWord32ToWord64NoPhis(OpIndex node) {
           case MachineRepresentation::kWord16:
             return true;
           case MachineRepresentation::kWord32:
-            return !load.is_atomic();
+            // A Word32 vreg is reloaded from its spill slot with a
+            // sign-extending Lw (see CodeGenerator::AssembleMove), so a
+            // zero-extended register image is not preserved across spills.
+            // Always emit an explicit zero-extension.
+            return false;
           default:
             return false;
         }
@@ -1619,7 +1736,10 @@ void InstructionSelector::VisitTruncateInt64ToInt32(OpIndex node) {
   auto value = op.input(0);
   if (CanCover(node, value)) {
     const Operation& input_op = Get(value);
-    if (input_op.Is<Opmask::kWord64ShiftRightArithmetic>()) {
+    if (const ShiftOp* shift = input_op.TryCast<ShiftOp>();
+        shift != nullptr && shift->rep == WordRepresentation::Word64() &&
+        (shift->kind == ShiftOp::Kind::kShiftRightArithmetic ||
+         shift->kind == ShiftOp::Kind::kShiftRightArithmeticShiftOutZeros)) {
       auto shift_value = input_op.input(1);
       if (CanCover(value, input_op.input(0)) &&
           TryEmitExtendingLoad(this, value, node)) {
@@ -1750,6 +1870,16 @@ void InstructionSelector::EmitPrepareArguments(
     OpIndex node) {
   RiscvOperandGenerator g(this);
 
+  // Zero-valued constants (e.g. Smi zero) can be stored through the zero
+  // register, but only for non-FP parameters: the code generator dispatches
+  // FP pokes on the operand being an FP register.
+  auto poke_value = [&](const PushParameter& input) {
+    if (IsFloatingPoint(input.location.GetType().representation())) {
+      return g.UseRegister(input.node);
+    }
+    return g.UseRegisterOrImmediateZero(input.node);
+  };
+
   // Prepare for C function call.
   if (call_descriptor->IsCFunctionCall()) {
     int gp_param_count = static_cast<int>(call_descriptor->GPParameterCount());
@@ -1759,11 +1889,11 @@ void InstructionSelector::EmitPrepareArguments(
     Emit(kArchPrepareCallCFunction, g.NoOutput(),
          g.TempImmediate(param_counts));
     // Poke any stack arguments.
-    int slot = 0;
-    for (PushParameter input : (*arguments)) {
-      Emit(kRiscvStoreToStackSlot, g.NoOutput(), g.UseRegister(input.node),
-           g.TempImmediate(slot << kSystemPointerSizeLog2));
-      ++slot;
+    for (size_t n = 0; n < arguments->size(); ++n) {
+      PushParameter input = (*arguments)[n];
+      if (!input.node.valid()) continue;
+      Emit(kRiscvStoreToStackSlot, g.NoOutput(), poke_value(input),
+           g.TempImmediate(static_cast<int>(n << kSystemPointerSizeLog2)));
     }
   } else {
     int push_count = static_cast<int>(call_descriptor->ParameterSlotCount());
@@ -1781,7 +1911,7 @@ void InstructionSelector::EmitPrepareArguments(
     for (size_t n = 0; n < arguments->size(); ++n) {
       PushParameter input = (*arguments)[n];
       if (input.node.valid()) {
-        Emit(kRiscvStoreToStackSlot, g.NoOutput(), g.UseRegister(input.node),
+        Emit(kRiscvStoreToStackSlot, g.NoOutput(), poke_value(input),
              g.TempImmediate(static_cast<int>(n << kSystemPointerSizeLog2)));
       }
     }
@@ -1958,7 +2088,9 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
 
   if (write_barrier_kind != kNoWriteBarrier &&
       !v8_flags.disable_write_barriers) {
-    DCHECK(CanBeTaggedPointer(rep));
+    DCHECK(CanBeTaggedOrCompressedPointer(rep) ||
+           (write_barrier_kind == kSkippedWriteBarrier &&
+            rep == MachineRepresentation::kTaggedSigned));
     DCHECK_EQ(AtomicWidthSize(width), kTaggedSize);
     AddressingMode addressing_mode;
     InstructionOperand inputs[3];
@@ -1973,10 +2105,12 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
     }
     inputs[input_count++] = g.UseUniqueRegister(value);
     InstructionOperand temps[] = {g.TempRegister(), g.TempRegister()};
-    size_t const temp_count = arraysize(temps);
+    size_t const temp_count = std::size(temps);
 
     if (write_barrier_kind == kSkippedWriteBarrier) {
       code = kArchAtomicStoreSkippedWriteBarrier;
+      code |=
+          CheckSmiField::encode(rep == MachineRepresentation::kTaggedSigned);
     } else {
       RecordWriteMode record_write_mode =
           WriteBarrierKindToRecordWriteMode(write_barrier_kind);
@@ -2112,7 +2246,7 @@ void InstructionSelector::VisitStackPointerGreaterThan(
                                         : OperandGenerator::kRegister;
 
   InstructionOperand inputs[] = {g.UseRegisterWithMode(value, register_mode)};
-  static constexpr int input_count = arraysize(inputs);
+  static constexpr int input_count = std::size(inputs);
 
   EmitWithContinuation(opcode, output_count, outputs, input_count, inputs,
                        temp_count, temps, cont);
@@ -2514,8 +2648,8 @@ void VisitAtomicCompareExchange(InstructionSelector* selector, OpIndex node,
   if (access_kind == MemoryAccessKind::kTrapping) {
     code |= AccessModeField::encode(kMemoryAccessTrapping);
   }
-  selector->Emit(code, arraysize(outputs), outputs, input_count, inputs,
-                 arraysize(temps), temps);
+  selector->Emit(code, std::size(outputs), outputs, input_count, inputs,
+                 std::size(temps), temps);
 }
 
 void InstructionSelector::VisitWord32AtomicExchange(OpIndex node) {

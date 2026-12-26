@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <utility>
 
 #include "src/codegen/cpu-features.h"
 #include "src/compiler/turboshaft/dead-code-elimination-reducer.h"
@@ -16,6 +18,492 @@ namespace v8::internal::compiler::turboshaft {
 using InstructionSelectionNormalizationReducerTest = ReducerTest;
 
 #if V8_ENABLE_SIMD128 && defined(V8_TARGET_ARCH_ARM64)
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       MaskedSimd128TruncateRemovesFullUnsignedMask) {
+  // Input:
+  //   I8x16UConvertI16x8(And(left, 0x00ff), And(0x00ff, right))
+  // Expected:
+  //   I8x16TruncateI16x8(left, right)
+  using Kind = Simd128BinopOp::Kind;
+  struct TestCase {
+    Kind kind;
+    std::array<uint64_t, 2> mask;
+    Kind expected_kind;
+  };
+  constexpr TestCase test_cases[] = {
+      {Kind::kI8x16UConvertI16x8,
+       {0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI16x8UConvertI32x4,
+       {0x0000ffff0000ffff, 0x0000ffff0000ffff},
+       Kind::kI16x8TruncateI32x4},
+  };
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (const TestCase& test_case : test_cases) {
+    TestInstance test = CreateFromGraph(
+        base::VectorOf(parameter_reps),
+        [&](TestInstance& t) {
+          const V<Simd128> left = t.Capture(t.GetParameter<Simd128>(0), "left");
+          const V<Simd128> right =
+              t.Capture(t.GetParameter<Simd128>(1), "right");
+          const V<Simd128> mask = t.Asm().Simd128Constant(
+              reinterpret_cast<const uint8_t*>(test_case.mask.data()));
+          const V<Simd128> masked_left =
+              t.Asm().Simd128Binop(left, mask, Kind::kS128And);
+          const V<Simd128> masked_right =
+              t.Asm().Simd128Binop(mask, right, Kind::kS128And);
+          t.Asm().Return(t.Capture(
+              t.Asm().Simd128Binop(masked_left, masked_right, test_case.kind),
+              "truncate"));
+        },
+        true);
+    test.Run<InstructionSelectionNormalizationReducer>();
+    test.Run<DeadCodeEliminationReducer>();
+    EXPECT_EQ(1U, test.CountOp(Opcode::kSimd128Binop));
+    const Simd128BinopOp* truncate =
+        test.GetCapturedAs<Simd128BinopOp>("truncate");
+    ASSERT_NE(truncate, nullptr);
+    EXPECT_EQ(test_case.expected_kind, truncate->kind);
+    EXPECT_TRUE(test.GetCapture("left").Is(truncate->left()));
+    EXPECT_TRUE(test.GetCapture("right").Is(truncate->right()));
+  }
+}
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       MaskedSimd128TruncatePreservesPartialMask) {
+  // Input:
+  //   I8x16{S,U}ConvertI16x8(And(left, 0x007f), And(right, 0x007f))
+  // Expected:
+  //   I8x16TruncateI16x8(And(left, 0x007f), And(right, 0x007f))
+  using Kind = Simd128BinopOp::Kind;
+  struct TestCase {
+    Kind kind;
+    std::array<uint64_t, 2> mask;
+    Kind expected_kind;
+  };
+  constexpr TestCase test_cases[] = {
+      {Kind::kI8x16UConvertI16x8,
+       {0x007f007f007f007f, 0x007f007f007f007f},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI8x16UConvertI16x8,
+       {0x0055005500550055, 0x0055005500550055},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI8x16SConvertI16x8,
+       {0x007f007f007f007f, 0x007f007f007f007f},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI8x16SConvertI16x8,
+       {0x003f003f003f003f, 0x003f003f003f003f},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI8x16SConvertI16x8,
+       {0x0055005500550055, 0x0055005500550055},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI16x8UConvertI32x4,
+       {0x00007fff00007fff, 0x00007fff00007fff},
+       Kind::kI16x8TruncateI32x4},
+      {Kind::kI16x8UConvertI32x4,
+       {0x0000555500005555, 0x0000555500005555},
+       Kind::kI16x8TruncateI32x4},
+      {Kind::kI16x8SConvertI32x4,
+       {0x00007fff00007fff, 0x00007fff00007fff},
+       Kind::kI16x8TruncateI32x4},
+      {Kind::kI16x8SConvertI32x4,
+       {0x00003fff00003fff, 0x00003fff00003fff},
+       Kind::kI16x8TruncateI32x4},
+      {Kind::kI16x8SConvertI32x4,
+       {0x0000555500005555, 0x0000555500005555},
+       Kind::kI16x8TruncateI32x4},
+      {Kind::kI8x16UConvertI16x8,
+       {0x00ff00ff00ff00ff, 0x00fe00ff00ff00ff},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI16x8UConvertI32x4,
+       {0x0000ffff0000ffff, 0x0000fffe0000ffff},
+       Kind::kI16x8TruncateI32x4},
+      {Kind::kI8x16UConvertI16x8,
+       {0x0000000000000000, 0x0000000000000000},
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI16x8UConvertI32x4,
+       {0x0000000000000000, 0x0000000000000000},
+       Kind::kI16x8TruncateI32x4},
+  };
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (const TestCase& test_case : test_cases) {
+    TestInstance test = CreateFromGraph(
+        base::VectorOf(parameter_reps),
+        [&](TestInstance& t) {
+          const V<Simd128> left = t.GetParameter<Simd128>(0);
+          const V<Simd128> right = t.GetParameter<Simd128>(1);
+          const V<Simd128> mask = t.Asm().Simd128Constant(
+              reinterpret_cast<const uint8_t*>(test_case.mask.data()));
+          const V<Simd128> masked_left = t.Capture(
+              t.Asm().Simd128Binop(left, mask, Kind::kS128And), "masked_left");
+          const V<Simd128> masked_right =
+              t.Capture(t.Asm().Simd128Binop(mask, right, Kind::kS128And),
+                        "masked_right");
+          t.Asm().Return(t.Capture(
+              t.Asm().Simd128Binop(masked_left, masked_right, test_case.kind),
+              "narrow"));
+        },
+        true);
+    test.Run<InstructionSelectionNormalizationReducer>();
+    test.Run<DeadCodeEliminationReducer>();
+    // Both ANDs and the narrowing operation remain.
+    EXPECT_EQ(3U, test.CountOp(Opcode::kSimd128Binop));
+    const Simd128BinopOp* narrow = test.GetCapturedAs<Simd128BinopOp>("narrow");
+    ASSERT_NE(narrow, nullptr);
+    EXPECT_EQ(test_case.expected_kind, narrow->kind);
+    EXPECT_TRUE(test.GetCapture("masked_left").Is(narrow->left()));
+    EXPECT_TRUE(test.GetCapture("masked_right").Is(narrow->right()));
+  }
+}
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       MaskedSimd128TruncateNoMatch) {
+  // Input:
+  //   I8x16{S,U}ConvertI16x8(And(left, mask), And(mask, right))
+  // Expected: unchanged because the mask allows one lane to saturate.
+  using Kind = Simd128BinopOp::Kind;
+  struct TestCase {
+    Kind kind;
+    std::array<uint64_t, 2> mask;
+  };
+  constexpr TestCase test_cases[] = {
+      {Kind::kI8x16SConvertI16x8, {0x007f007f007f007f, 0x0080007f007f007f}},
+      {Kind::kI8x16UConvertI16x8, {0x00ff00ff00ff0100, 0x00ff00ff00ff00ff}},
+      {Kind::kI16x8SConvertI32x4, {0x00007fff00007fff, 0x0000800000007fff}},
+      {Kind::kI16x8UConvertI32x4, {0x0000ffff00010000, 0x0000ffff0000ffff}},
+      {Kind::kI8x16SConvertI16x8, {0x007f007f007f007f, 0x807f007f007f007f}},
+      {Kind::kI8x16UConvertI16x8, {0x00ff00ff00ff00ff, 0x80ff00ff00ff00ff}},
+      {Kind::kI16x8SConvertI32x4, {0x00007fff00007fff, 0x80007fff00007fff}},
+      {Kind::kI16x8UConvertI32x4, {0x0000ffff0000ffff, 0x8000ffff0000ffff}},
+  };
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (const TestCase& test_case : test_cases) {
+    TestInstance test = CreateFromGraph(
+        base::VectorOf(parameter_reps),
+        [&](TestInstance& t) {
+          const V<Simd128> left = t.GetParameter<Simd128>(0);
+          const V<Simd128> right = t.GetParameter<Simd128>(1);
+          const V<Simd128> mask = t.Asm().Simd128Constant(
+              reinterpret_cast<const uint8_t*>(test_case.mask.data()));
+          const V<Simd128> masked_left = t.Capture(
+              t.Asm().Simd128Binop(left, mask, Kind::kS128And), "masked_left");
+          const V<Simd128> masked_right =
+              t.Capture(t.Asm().Simd128Binop(mask, right, Kind::kS128And),
+                        "masked_right");
+          t.Asm().Return(t.Capture(
+              t.Asm().Simd128Binop(masked_left, masked_right, test_case.kind),
+              "narrow"));
+        },
+        true);
+    test.Run<InstructionSelectionNormalizationReducer>();
+    test.Run<DeadCodeEliminationReducer>();
+    EXPECT_EQ(3U, test.CountOp(Opcode::kSimd128Binop));
+    const Simd128BinopOp* narrow = test.GetCapturedAs<Simd128BinopOp>("narrow");
+    ASSERT_NE(narrow, nullptr);
+    EXPECT_EQ(test_case.kind, narrow->kind);
+    EXPECT_TRUE(test.GetCapture("masked_left").Is(narrow->left()));
+    EXPECT_TRUE(test.GetCapture("masked_right").Is(narrow->right()));
+  }
+}
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       MaskedSimd128TruncateAsymmetricInputs) {
+  // Input:
+  //   I8x16UConvertI16x8(And(x, 0x00ff), And(x, y))
+  // Expected: unchanged because And(x, y) may require saturation.
+  //
+  // Input:
+  //   I8x16UConvertI16x8(And(x, 0x00ff), And(y, partial_mask))
+  // Expected:
+  //   I8x16TruncateI16x8(x, And(y, partial_mask))
+  using Kind = Simd128BinopOp::Kind;
+  struct TestCase {
+    Kind kind;
+    uint64_t full_mask;
+    bool use_partial_mask;
+    Kind expected_kind;
+  };
+  constexpr TestCase test_cases[] = {
+      {Kind::kI8x16UConvertI16x8, 0x00ff00ff00ff00ff, false,
+       Kind::kI8x16UConvertI16x8},
+      {Kind::kI8x16UConvertI16x8, 0x00ff00ff00ff00ff, true,
+       Kind::kI8x16TruncateI16x8},
+      {Kind::kI16x8UConvertI32x4, 0x0000ffff0000ffff, false,
+       Kind::kI16x8UConvertI32x4},
+      {Kind::kI16x8UConvertI32x4, 0x0000ffff0000ffff, true,
+       Kind::kI16x8TruncateI32x4},
+  };
+  constexpr std::array<uint8_t, kSimd128Size> partial_mask{0x7f};
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.expected_kind);
+    const std::array full_mask = {test_case.full_mask, test_case.full_mask};
+    for (bool mask_on_left : {false, true}) {
+      SCOPED_TRACE(mask_on_left);
+      TestInstance test = CreateFromGraph(
+          base::VectorOf(parameter_reps),
+          [&](TestInstance& t) {
+            const V<Simd128> x = t.Capture(t.GetParameter<Simd128>(0), "x");
+            const V<Simd128> y = t.GetParameter<Simd128>(1);
+            const V<Simd128> full = t.Asm().Simd128Constant(
+                reinterpret_cast<const uint8_t*>(full_mask.data()));
+            V<Simd128> left = t.Capture(
+                t.Asm().Simd128Binop(x, full, Kind::kS128And), "masked");
+            V<Simd128> right =
+                test_case.use_partial_mask
+                    ? t.Asm().Simd128Binop(
+                          y, t.Asm().Simd128Constant(partial_mask),
+                          Kind::kS128And)
+                    : t.Asm().Simd128Binop(x, y, Kind::kS128And);
+            t.Capture(right, "other");
+            if (!mask_on_left) std::swap(left, right);
+            t.Asm().Return(t.Capture(
+                t.Asm().Simd128Binop(left, right, test_case.kind), "narrow"));
+          },
+          true);
+      test.Run<InstructionSelectionNormalizationReducer>();
+      test.Run<DeadCodeEliminationReducer>();
+      const auto* narrow = test.GetCapturedAs<Simd128BinopOp>("narrow");
+      ASSERT_NE(narrow, nullptr);
+      EXPECT_EQ(test_case.expected_kind, narrow->kind);
+      const bool drop_mask = test_case.expected_kind != test_case.kind;
+      EXPECT_EQ(drop_mask, test.GetCapture("masked").IsEmpty());
+      EXPECT_TRUE(test.GetCapture(drop_mask ? "x" : "masked")
+                      .Is(mask_on_left ? narrow->left() : narrow->right()));
+      EXPECT_TRUE(test.GetCapture("other").Is(mask_on_left ? narrow->right()
+                                                           : narrow->left()));
+    }
+  }
+}
+
+namespace {
+
+struct ShiftTruncateConfig {
+  Simd128BinopOp::Kind narrow;
+  Simd128BinopOp::Kind truncate;
+  Simd128ShiftOp::Kind shl;
+  Simd128ShiftOp::Kind shr;
+};
+
+constexpr ShiftTruncateConfig kShiftTruncateConfigs[] = {
+    {Simd128BinopOp::Kind::kI8x16SConvertI16x8,
+     Simd128BinopOp::Kind::kI8x16TruncateI16x8, Simd128ShiftOp::Kind::kI16x8Shl,
+     Simd128ShiftOp::Kind::kI16x8ShrS},
+    {Simd128BinopOp::Kind::kI8x16UConvertI16x8,
+     Simd128BinopOp::Kind::kI8x16TruncateI16x8, Simd128ShiftOp::Kind::kI16x8Shl,
+     Simd128ShiftOp::Kind::kI16x8ShrU},
+    {Simd128BinopOp::Kind::kI16x8SConvertI32x4,
+     Simd128BinopOp::Kind::kI16x8TruncateI32x4, Simd128ShiftOp::Kind::kI32x4Shl,
+     Simd128ShiftOp::Kind::kI32x4ShrS},
+    {Simd128BinopOp::Kind::kI16x8UConvertI32x4,
+     Simd128BinopOp::Kind::kI16x8TruncateI32x4, Simd128ShiftOp::Kind::kI32x4Shl,
+     Simd128ShiftOp::Kind::kI32x4ShrU},
+};
+
+}  // namespace
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       RightShiftSimd128Truncate) {
+  // Input:
+  //   I8x16{S,U}ConvertI16x8(
+  //       I16x8Shr{S,U}(left, 8), I16x8Shr{S,U}(right, 8))
+  // Expected:
+  //   I8x16TruncateI16x8(
+  //       I16x8Shr{S,U}(left, 8), I16x8Shr{S,U}(right, 8))
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (const ShiftTruncateConfig& config : kShiftTruncateConfigs) {
+    const int narrow_lane_bits =
+        ElementSizeInBits(Simd128BinopOp::input_element_rep(config.narrow)) / 2;
+    for (bool zero_upper : {false, true}) {
+      TestInstance test = CreateFromGraph(
+          base::VectorOf(parameter_reps),
+          [&](TestInstance& t) {
+            const V<Word32> shift_amount =
+                t.Asm().Word32Constant(narrow_lane_bits);
+            const V<Simd128> left =
+                t.Capture(t.Asm().Simd128Shift(t.GetParameter<Simd128>(0),
+                                               shift_amount, config.shr),
+                          "shifted_left");
+            const V<Simd128> right =
+                zero_upper ? t.Asm().Simd128Constant(Simd128ConstantOp::kZero)
+                           : t.Asm().Simd128Shift(t.GetParameter<Simd128>(1),
+                                                  shift_amount, config.shr);
+            t.Capture(right, "right");
+            t.Asm().Return(t.Capture(
+                t.Asm().Simd128Binop(left, right, config.narrow), "truncate"));
+          },
+          true);
+      test.Run<InstructionSelectionNormalizationReducer>();
+      const auto* truncate = test.GetCapturedAs<Simd128BinopOp>("truncate");
+      ASSERT_NE(truncate, nullptr);
+      EXPECT_EQ(config.truncate, truncate->kind);
+      EXPECT_TRUE(test.GetCapture("shifted_left").Is(truncate->left()));
+      EXPECT_TRUE(test.GetCapture("right").Is(truncate->right()));
+    }
+  }
+}
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       LeftRightShiftSimd128Truncate) {
+  // Input:
+  //   I8x16{S,U}ConvertI16x8(
+  //       I16x8Shr{S,U}(I16x8Shl(left, n), 8),
+  //       I16x8Shr{S,U}(I16x8Shl(right, n), 8))
+  // Expected (n = 8):
+  //   I8x16TruncateI16x8(left, right)
+  // Expected (n = 7):
+  //   I8x16TruncateI16x8(
+  //       I16x8Shr{S,U}(I16x8Shl(left, 7), 8),
+  //       I16x8Shr{S,U}(I16x8Shl(right, 7), 8))
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (const ShiftTruncateConfig& config : kShiftTruncateConfigs) {
+    const int wide_lane_bits =
+        ElementSizeInBits(Simd128BinopOp::input_element_rep(config.narrow));
+    const int narrow_lane_bits = wide_lane_bits / 2;
+    struct TestCase {
+      int left_amount;
+      int right_amount;
+      bool remove_shifts;
+    };
+    const TestCase test_cases[] = {
+        {narrow_lane_bits, narrow_lane_bits, true},
+        {narrow_lane_bits - 1, narrow_lane_bits, false},
+        {wide_lane_bits + narrow_lane_bits, narrow_lane_bits, true},
+        {narrow_lane_bits, -narrow_lane_bits, true},
+        {narrow_lane_bits, narrow_lane_bits + 1, false},
+        {wide_lane_bits + narrow_lane_bits, wide_lane_bits + narrow_lane_bits,
+         true},
+    };
+    for (const TestCase& test_case : test_cases) {
+      TestInstance test = CreateFromGraph(
+          base::VectorOf(parameter_reps),
+          [&](TestInstance& t) {
+            V<Simd128> left = t.Capture(t.GetParameter<Simd128>(0), "left");
+            V<Simd128> right = t.Capture(t.GetParameter<Simd128>(1), "right");
+            const V<Word32> left_amount =
+                t.Asm().Word32Constant(test_case.left_amount);
+            left = t.Asm().Simd128Shift(left, left_amount, config.shl);
+            right = t.Asm().Simd128Shift(right, left_amount, config.shl);
+            const V<Word32> right_amount =
+                t.Asm().Word32Constant(test_case.right_amount);
+            left =
+                t.Capture(t.Asm().Simd128Shift(left, right_amount, config.shr),
+                          "shifted_left");
+            right =
+                t.Capture(t.Asm().Simd128Shift(right, right_amount, config.shr),
+                          "shifted_right");
+            t.Asm().Return(t.Capture(
+                t.Asm().Simd128Binop(left, right, config.narrow), "truncate"));
+          },
+          true);
+      test.Run<InstructionSelectionNormalizationReducer>();
+      const Simd128BinopOp* truncate =
+          test.GetCapturedAs<Simd128BinopOp>("truncate");
+      ASSERT_NE(truncate, nullptr);
+      EXPECT_EQ(config.truncate, truncate->kind);
+      EXPECT_TRUE(
+          test.GetCapture(test_case.remove_shifts ? "left" : "shifted_left")
+              .Is(truncate->left()));
+      EXPECT_TRUE(
+          test.GetCapture(test_case.remove_shifts ? "right" : "shifted_right")
+              .Is(truncate->right()));
+    }
+  }
+}
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       LeftRightShiftSimd128TruncateZeroUpperHalf) {
+  // Input:
+  //   I8x16{S,U}ConvertI16x8(I16x8Shr{S,U}(I16x8Shl(input, 8), n), zero)
+  // Expected (n = 8):
+  //   I8x16TruncateI16x8(input, zero)
+  // Expected (n = 9):
+  //   I8x16TruncateI16x8(I16x8Shr{S,U}(I16x8Shl(input, 8), 9), zero)
+  const std::array parameter_reps = {RegisterRepresentation::Simd128()};
+  for (const ShiftTruncateConfig& config : kShiftTruncateConfigs) {
+    const int narrow_lane_bits =
+        ElementSizeInBits(Simd128BinopOp::input_element_rep(config.narrow)) / 2;
+    for (int right_amount : {narrow_lane_bits, narrow_lane_bits + 1}) {
+      TestInstance test = CreateFromGraph(
+          base::VectorOf(parameter_reps),
+          [&](TestInstance& t) {
+            const V<Simd128> input =
+                t.Capture(t.GetParameter<Simd128>(0), "input");
+            const V<Simd128> shl = t.Asm().Simd128Shift(
+                input, t.Asm().Word32Constant(narrow_lane_bits), config.shl);
+            const V<Simd128> shr = t.Capture(
+                t.Asm().Simd128Shift(shl, t.Asm().Word32Constant(right_amount),
+                                     config.shr),
+                "shifted");
+            const V<Simd128> zero = t.Capture(
+                t.Asm().Simd128Constant(Simd128ConstantOp::kZero), "zero");
+            t.Asm().Return(t.Capture(
+                t.Asm().Simd128Binop(shr, zero, config.narrow), "truncate"));
+          },
+          true);
+      test.Run<InstructionSelectionNormalizationReducer>();
+      const auto* truncate = test.GetCapturedAs<Simd128BinopOp>("truncate");
+      ASSERT_NE(truncate, nullptr);
+      EXPECT_EQ(config.truncate, truncate->kind);
+      const bool remove_shifts = right_amount == narrow_lane_bits;
+      EXPECT_TRUE(test.GetCapture(remove_shifts ? "input" : "shifted")
+                      .Is(truncate->left()));
+      EXPECT_TRUE(test.GetCapture("zero").Is(truncate->right()));
+    }
+  }
+}
+
+TEST_F(InstructionSelectionNormalizationReducerTest,
+       LeftRightShiftSimd128TruncateNoMatch) {
+  // Input:
+  //   low = I16x8ShrU(I16x8Shl(left, 8), 8)
+  //   I8x16UConvertI16x8(low, I32x4ShrU(right, 8))
+  //   I8x16UConvertI16x8(low, NonZeroConstant)
+  // Expected: unchanged.
+  using Kind = Simd128BinopOp::Kind;
+  using ShiftKind = Simd128ShiftOp::Kind;
+  const RegisterRepresentation simd_rep = RegisterRepresentation::Simd128();
+  const std::array parameter_reps = {simd_rep, simd_rep};
+  for (bool constant_upper : {false, true}) {
+    TestInstance test = CreateFromGraph(
+        base::VectorOf(parameter_reps),
+        [&](TestInstance& t) {
+          const V<Word32> amount = t.Asm().Word32Constant(8);
+          V<Simd128> left = t.Asm().Simd128Shift(t.GetParameter<Simd128>(0),
+                                                 amount, ShiftKind::kI16x8Shl);
+          left = t.Capture(
+              t.Asm().Simd128Shift(left, amount, ShiftKind::kI16x8ShrU),
+              "left");
+          V<Simd128> right;
+          if (constant_upper) {
+            std::array<uint8_t, kSimd128Size> upper{};
+            upper.back() = 1;
+            right = t.Asm().Simd128Constant(upper);
+          } else {
+            right = t.Asm().Simd128Shift(t.GetParameter<Simd128>(1), amount,
+                                         ShiftKind::kI32x4ShrU);
+          }
+          t.Capture(right, "right");
+          t.Asm().Return(t.Capture(
+              t.Asm().Simd128Binop(left, right, Kind::kI8x16UConvertI16x8),
+              "narrow"));
+        },
+        true);
+    test.Run<InstructionSelectionNormalizationReducer>();
+    const auto* narrow = test.GetCapturedAs<Simd128BinopOp>("narrow");
+    ASSERT_NE(narrow, nullptr);
+    EXPECT_EQ(Kind::kI8x16UConvertI16x8, narrow->kind);
+    EXPECT_TRUE(test.GetCapture("left").Is(narrow->left()));
+    EXPECT_TRUE(test.GetCapture("right").Is(narrow->right()));
+  }
+}
+
 TEST_F(InstructionSelectionNormalizationReducerTest,
        ReduceWideningLoadTransforms) {
   using TransformKind = Simd128LoadTransformOp::TransformKind;
@@ -66,15 +554,22 @@ TEST_F(InstructionSelectionNormalizationReducerTest,
   }
 }
 
-TEST_F(InstructionSelectionNormalizationReducerTest, ReduceWasmDotsToArmDot) {
+class WasmDotNormalizationTest
+    : public InstructionSelectionNormalizationReducerTest,
+      public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(SignedAndUnsigned, WasmDotNormalizationTest,
+                         ::testing::Bool());
+
+TEST_P(WasmDotNormalizationTest, ReduceWasmDotsToArmDot) {
   // Input:
   //   I32x4Add(
-  //       I32x4DotI16x8S(I16x8SConvertI8x16Low(left),
-  //                      I16x8SConvertI8x16Low(right)),
-  //       I32x4DotI16x8S(I16x8SConvertI8x16High(left),
-  //                      I16x8SConvertI8x16High(right)))
+  //       I32x4DotI16x8S(I16x8{S,U}ConvertI8x16Low(left),
+  //                      I16x8{S,U}ConvertI8x16Low(right)),
+  //       I32x4DotI16x8S(I16x8{S,U}ConvertI8x16High(left),
+  //                      I16x8{S,U}ConvertI8x16High(right)))
   // Expected:
-  //   I32x4DotI8x16S(Shuffle(left), Shuffle(right))
+  //   I32x4DotI8x16{S,U}(Shuffle(left), Shuffle(right))
   if (!CpuFeatures::IsSupported(DOTPROD)) GTEST_SKIP();
 
   using BinopKind = Simd128BinopOp::Kind;
@@ -83,7 +578,7 @@ TEST_F(InstructionSelectionNormalizationReducerTest, ReduceWasmDotsToArmDot) {
                                          RegisterRepresentation::Simd128()};
   auto test = CreateFromGraph(
       base::VectorOf(parameter_reps),
-      [](TestInstance& test_instance) {
+      [is_unsigned = GetParam()](TestInstance& test_instance) {
         V<Simd128> left = test_instance.Capture(
             test_instance.GetParameter<Simd128>(0), "left");
         V<Simd128> right = test_instance.Capture(
@@ -96,8 +591,12 @@ TEST_F(InstructionSelectionNormalizationReducerTest, ReduceWasmDotsToArmDot) {
           return test_instance.Asm().Simd128Binop(
               left_extension, right_extension, BinopKind::kI32x4DotI16x8S);
         };
-        V<Simd128> low_dot = WasmDot(UnaryKind::kI16x8SConvertI8x16Low);
-        V<Simd128> high_dot = WasmDot(UnaryKind::kI16x8SConvertI8x16High);
+        V<Simd128> low_dot =
+            WasmDot(is_unsigned ? UnaryKind::kI16x8UConvertI8x16Low
+                                : UnaryKind::kI16x8SConvertI8x16Low);
+        V<Simd128> high_dot =
+            WasmDot(is_unsigned ? UnaryKind::kI16x8UConvertI8x16High
+                                : UnaryKind::kI16x8SConvertI8x16High);
         V<Simd128> add = test_instance.Asm().Simd128Binop(low_dot, high_dot,
                                                           BinopKind::kI32x4Add);
         test_instance.Asm().Return(test_instance.Capture(add, "add"));
@@ -112,7 +611,9 @@ TEST_F(InstructionSelectionNormalizationReducerTest, ReduceWasmDotsToArmDot) {
   ASSERT_EQ(test.CountOp(Opcode::kSimd128Shuffle), 2u);
   const auto* dot = test.GetCapture("add").GetFirst<Simd128BinopOp>();
   ASSERT_NE(dot, nullptr);
-  EXPECT_EQ(BinopKind::kI32x4DotI8x16S, dot->kind);
+  EXPECT_EQ(
+      GetParam() ? BinopKind::kI32x4DotI8x16U : BinopKind::kI32x4DotI8x16S,
+      dot->kind);
 
   constexpr std::array expected_shuffle = {0, 1, 8,  9,  2, 3, 10, 11,
                                            4, 5, 12, 13, 6, 7, 14, 15};
@@ -132,10 +633,10 @@ TEST_F(InstructionSelectionNormalizationReducerTest, ReduceWasmDotsToArmDot) {
 TEST_F(InstructionSelectionNormalizationReducerTest,
        ReduceWasmDotOfWideningLoads) {
   // Input:
-  //   I32x4DotI16x8S(Load8x8S/U(left), Load8x8S/U(right))
+  //   I32x4DotI16x8S(Load8x8{S,U}(left), Load8x8{S,U}(right))
   // Expected:
-  //   I32x4ExtAddPairwiseI16x8S/U(
-  //       I16x8ExtMulLowI8x16S/U(Load64Zero(left), Load64Zero(right)))
+  //   I32x4ExtAddPairwiseI16x8{S,U}(
+  //       I16x8ExtMulLowI8x16{S,U}(Load64Zero(left), Load64Zero(right)))
   using BinopKind = Simd128BinopOp::Kind;
   using TransformKind = Simd128LoadTransformOp::TransformKind;
   using UnaryKind = Simd128UnaryOp::Kind;

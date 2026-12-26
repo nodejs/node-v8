@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "src/codegen/macro-assembler.h"
@@ -45,6 +46,7 @@
 #include "test/common/assembler-tester.h"
 #include "test/common/flag-utils.h"
 #include "test/common/value-helper.h"
+#include "test/unittests/assembler/write-barrier-test-helper.h"
 #include "test/unittests/test-utils.h"
 #include "third_party/fp16/src/include/fp16.h"
 
@@ -386,7 +388,7 @@ TEST_F(MacroAssemblerX64Test, SmiTag) {
   // Different target registers. Make sure to check that using register rcx
   // is okay even though that is also the src register in the calls to SmiTag.
   Register targets[2] = {r8, rcx};
-  for (size_t i = 0; i < arraysize(targets); i++) {
+  for (size_t i = 0; i < std::size(targets); i++) {
     Register target = targets[i];
     CHECK_NE(rax, target);
     CHECK_NE(rdx, target);
@@ -3122,6 +3124,33 @@ TEST_F(MacroAssemblerX64Test, PshufdOptimization) {
       EXPECT_EQ(output[i], input[0]);
     }
   }
+}
+
+TEST_F(MacroAssemblerX64Test, PreCheckSkippedWriteBarrier) {
+  Isolate* isolate = i_isolate();
+  auto buffer = AllocateAssemblerBuffer();
+  MacroAssembler masm(isolate, v8::internal::CodeObjectRequired{false},
+                      buffer->CreateView());
+
+  // The pre-check reads the allocation state through the root register, which
+  // is callee-saved on x64.
+  masm.pushq(kRootRegister);
+  masm.movq(kRootRegister, kCArgRegs[2]);
+
+  Label ok, done;
+  masm.PreCheckSkippedWriteBarrier(kCArgRegs[0], kCArgRegs[1], rax, &ok);
+  masm.xorl(rax, rax);
+  masm.jmp(&done);
+  masm.bind(&ok);
+  masm.movl(rax, Immediate(1));
+  masm.bind(&done);
+  masm.popq(kRootRegister);
+  masm.ret(0);
+
+  buffer->MakeExecutable();
+  using F = int(Address, Address, Address);
+  auto f = GeneratedCode<F>::FromBuffer(isolate, buffer->start());
+  TestPreCheckSkippedWriteBarrier(isolate, f);
 }
 
 #undef __

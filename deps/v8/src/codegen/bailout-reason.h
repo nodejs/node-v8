@@ -72,6 +72,7 @@ namespace internal {
   V(kShouldNotDirectlyEnterOsrFunction,                                        \
     "Should not directly enter OSR-compiled function")                         \
   V(kStackAccessBelowStackPointer, "Stack access below stack pointer")         \
+  V(kOsrUnexpectedBytecodeArray, "Unexpected bytecode array on OSR entry")     \
   V(kOsrUnexpectedStackSize, "Unexpected stack size on OSR entry")             \
   V(kStackFrameTypesMustMatch, "Stack frame types must match")                 \
   V(kTaggedSignedNotSmi, "TaggedSigned is not a smi")                          \
@@ -118,8 +119,6 @@ namespace internal {
     "A type assertion failed in Turboshaft-generated code")                    \
   V(kTurboshaftLoadEliminationError,                                           \
     "Turboshaft's load elimination wrongly eliminated a Load")                 \
-  V(kMetadataAreaStartDoesNotMatch,                                            \
-    "The metadata doesn't belong to the chunk")                                \
   V(kExternalPointerTagMismatch,                                               \
     "Tag mismatch during external pointer access")                             \
   V(kTrustedPointerTagMismatch, "Tag mismatch during indirect pointer access") \
@@ -157,7 +156,8 @@ namespace internal {
   V(kBailedOutDueToDependencyChange, "Bailed out due to dependency change")  \
   V(kConcurrentMapDeprecation, "Maps became deprecated during optimization") \
   V(kDetachedNativeContext, "The native context is detached")                \
-  V(kCancelled, "Job got cancelled")
+  V(kCancelled, "Job got cancelled")                                         \
+  V(kOsrEntrypointUnreachable, "OSR entrypoint is unreachable")
 
 #define ERROR_MESSAGES_CONSTANTS(C, T) C,
 enum class BailoutReason : uint8_t {
@@ -200,7 +200,7 @@ inline bool IsTerminalBailoutReasonForTurbofan(BailoutReason reason) {
   switch (reason) {
 #define CASE(name, _) case BailoutReason::name:
     TERMINAL_BAILOUT_MESSAGES_LIST(CASE)
-    TERMINAL_MAGLEV_BAILOUT_MESSAGES_LIST(CASE)
+    TERMINAL_TURBOFAN_BAILOUT_MESSAGES_LIST(CASE)
 #undef CASE
     return true;
     default:

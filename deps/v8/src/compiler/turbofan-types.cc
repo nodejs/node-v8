@@ -5,6 +5,7 @@
 #include "src/compiler/turbofan-types.h"
 
 #include <iomanip>
+#include <iterator>
 
 #include "src/compiler/js-heap-broker.h"
 #include "src/numbers/conversions-inl.h"
@@ -162,10 +163,6 @@ Type::bitset BitsetType::Lub(MapRefLike map, JSHeapBroker* broker) {
     case SEQ_ONE_BYTE_STRING_TYPE:
     case SHARED_SEQ_TWO_BYTE_STRING_TYPE:
     case SHARED_SEQ_ONE_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_ONE_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
       return kString;
     case EXTERNAL_INTERNALIZED_TWO_BYTE_STRING_TYPE:
     case EXTERNAL_INTERNALIZED_ONE_BYTE_STRING_TYPE:
@@ -291,6 +288,8 @@ Type::bitset BitsetType::Lub(MapRefLike map, JSHeapBroker* broker) {
     case JS_ITERATOR_CONCAT_HELPER_TYPE:
     case JS_ITERATOR_ZIP_HELPER_TYPE:
     case JS_ITERATOR_ZIP_KEYED_HELPER_TYPE:
+    case JS_ITERATOR_CHUNKS_HELPER_TYPE:
+    case JS_ITERATOR_WINDOWS_HELPER_TYPE:
     case JS_VALID_ITERATOR_WRAPPER_TYPE:
     case JS_FINALIZATION_REGISTRY_TYPE:
     case JS_WEAK_MAP_TYPE:
@@ -368,7 +367,6 @@ Type::bitset BitsetType::Lub(MapRefLike map, JSHeapBroker* broker) {
     case FUNCTION_TEMPLATE_INFO_TYPE:
     case FUNCTION_TEMPLATE_RARE_DATA_TYPE:
     case ACCESSOR_PAIR_TYPE:
-    case EMBEDDER_DATA_ARRAY_TYPE:
     case FIXED_ARRAY_TYPE:
     case CLASS_BOILERPLATE_TYPE:
     case PROPERTY_DESCRIPTOR_OBJECT_TYPE:
@@ -1101,7 +1099,7 @@ void BitsetType::Print(std::ostream& os, bitset bits) {
 
   bool is_first = true;
   os << "(";
-  for (int i(arraysize(named_bitsets) - 1); bits != 0 && i >= 0; --i) {
+  for (int i(std::size(named_bitsets) - 1); bits != 0 && i >= 0; --i) {
     bitset subset = named_bitsets[i];
     if ((bits & subset) == subset) {
       if (!is_first) os << " | ";

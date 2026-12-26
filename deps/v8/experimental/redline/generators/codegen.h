@@ -29,6 +29,7 @@ class CodeGen {
 
   fast::Expression* Literal(JsType type = JsType::kUnknown);
   fast::Expression* Integer();  // small or interesting integer
+  fast::Expression* Int32();    // exact signed 32-bit integer, never `-0`
   fast::Expression* Number();
   fast::Expression* String();
   fast::Expression* Boolean();
@@ -83,7 +84,10 @@ class CodeGen {
   // Something with properties: an object-ish variable or a literal.
   fast::Expression* ObjectLike();
   // An assignment target: a mutable variable or a member of an object.
-  fast::Expression* Target();
+  fast::Expression* Target(bool allow_namespace_tail = false);
+  // Probability that a strict mutation keeps a module namespace under a try
+  // block instead of redirecting.
+  static double NamespaceMutationTailChance();
   // `object.name` or `object[expr]` depending on the name.
   fast::Expression* Property(fast::Expression* object, std::string_view name);
   fast::Expression* Property(fast::Expression* object);  // random name
@@ -108,7 +112,8 @@ class CodeGen {
                                               int depth = 1);
   // A new object of a builtin type of the model (`new DataView(buf)`,
   // `Temporal.PlainDate.from(...)`, `[].values()`), or nullptr.
-  fast::Expression* Instance(JsType type, int depth = 1);
+  fast::Expression* Instance(JsType type, int depth = 1,
+                             std::string_view hint = {});
   // `Name`, or `A.B` for a dotted global of the model (`Temporal.PlainDate`).
   fast::Expression* GlobalPath(std::string_view path);
   // A visible variable whose type has methods of its own in the model (not
@@ -163,6 +168,8 @@ class CodeGen {
                                           int max_args = 3);
   // Wraps an expression in a statement.
   fast::Statement* Stmt(fast::Expression* e) { return mk::ExprStmt(tree(), e); }
+  // True if `name` has no binding in scope and no enclosing dynamic scope.
+  bool ImplicitGlobalAllowed(std::string_view name);
 
   // Operator tables.
   static fast::BinaryOp RandomArithmeticOp(Random& rng);
@@ -171,6 +178,13 @@ class CodeGen {
   static fast::UnaryOp RandomUnaryOp(Random& rng);
   static fast::AssignOp RandomCompoundAssignOp(Random& rng);
   static fast::LogicalOp RandomLogicalOp(Random& rng);
+
+  // Valid-by-construction regular expression helpers shared with mutators.
+  static std::string RandomRegExpFlags(Random& rng);
+  static std::string RandomRegExpPattern(Random& rng, bool unicode, bool sets);
+  // A short pattern piece without capturing groups or backreferences, safe to
+  // combine with an existing pattern of the same `unicode` and `sets` mode.
+  static std::string RandomRegExpPiece(Random& rng, bool unicode, bool sets);
 
  private:
   struct ExprDepthGuard {
@@ -191,15 +205,15 @@ class CodeGen {
   // uses `name`. With `hoists` (a `var`), the statements of the tree block
   // count even inside nested generated code.
   bool NameIsFreeHere(std::string_view name, bool hoists);
-  // True if `x = v;` with this name creates a global property: no binding
-  // of the name is in scope, and no scope is dynamic.
-  bool ImplicitGlobalAllowed(std::string_view name);
 
   GenContext& ctx_;
 };
 
 // True for names usable as `obj.name` without quoting.
 bool IsIdentifierName(std::string_view name);
+
+// True if `value` is an exact signed 32-bit integer, excluding `-0`.
+bool IsInt32Number(double value);
 
 }  // namespace redline
 

@@ -40,7 +40,7 @@ extern transitioning builtin EnqueueMicrotask(Context, Microtask): Undefined;
 
 macro ExtractHandlerContextInternal(
     implicit context: Context)(
-    handler: Callable|JSGeneratorObject|Undefined): Context labels NotFound {
+    handler: PromiseReactionHandler): Context labels NotFound {
   let iter: JSAny = handler;
   while (true) {
     typeswitch (iter) {
@@ -65,8 +65,7 @@ macro ExtractHandlerContextInternal(
 }
 
 macro ExtractHandlerContext(
-    implicit context: Context)(
-    handler: Callable|JSGeneratorObject|Undefined): Context {
+    implicit context: Context)(handler: PromiseReactionHandler): Context {
   try {
     return ExtractHandlerContextInternal(handler) otherwise NotFound;
   } label NotFound deferred {
@@ -75,8 +74,8 @@ macro ExtractHandlerContext(
 }
 
 macro ExtractHandlerContext(
-    implicit context: Context)(primary: Callable|JSGeneratorObject|Undefined,
-    secondary: Callable|JSGeneratorObject|Undefined): Context {
+    implicit context: Context)(primary: PromiseReactionHandler,
+    secondary: PromiseReactionHandler): Context {
   try {
     return ExtractHandlerContextInternal(primary) otherwise NotFound;
   } label NotFound deferred {
@@ -89,8 +88,8 @@ macro ExtractHandlerContext(
 transitioning macro MorphAndEnqueuePromiseReaction(
     implicit context: Context)(promiseReaction: PromiseReaction,
     argument: JSAny, reactionType: constexpr PromiseReactionType): void {
-  let primaryHandler: Callable|JSGeneratorObject|Undefined;
-  let secondaryHandler: Callable|JSGeneratorObject|Undefined;
+  let primaryHandler: PromiseReactionHandler;
+  let secondaryHandler: PromiseReactionHandler;
   if constexpr (reactionType == kPromiseReactionFulfill) {
     primaryHandler = promiseReaction.fulfill_handler;
     secondaryHandler = promiseReaction.reject_handler;
@@ -256,6 +255,11 @@ transitioning builtin RejectPromise(
     // here, but we let the C++ code take care of this completely.
     return runtime::RejectPromise(promise, reason, debugEvent);
   }
+
+  // Match JSPromise::Reject (MoveMessageToPromise) on the slow path: when the
+  // debugger is inactive, any pending message is not attached to the promise
+  // and must still be cleared.
+  torque_internal::SetPendingMessage(TheHole);
 
   RunContextPromiseHookResolve(promise, promiseHookFlags);
 
@@ -468,8 +472,13 @@ transitioning javascript builtin PromiseCapabilityDefaultResolve(
 @export
 transitioning macro PerformPromiseThenImpl(
     implicit context: Context)(promise: JSPromise,
-    onFulfilled: Callable|Undefined, onRejected: Callable|Undefined,
+    onFulfilled: PromiseReactionHandler, onRejected: PromiseReactionHandler,
     resultPromiseOrCapability: JSPromise|PromiseCapability|Undefined): void {
+  // Generator handlers are only used by `await`, which has no result promise.
+  dcheck(
+      resultPromiseOrCapability == Undefined ||
+      (!Is<JSGeneratorObject>(onFulfilled) &&
+       !Is<JSGeneratorObject>(onRejected)));
   if (promise.Status() == PromisePromiseState::kPending) {
     // The {promise} is still in "Pending" state, so we just record a new
     // PromiseReaction holding both the onFulfilled and onRejected callbacks.
@@ -505,26 +514,10 @@ transitioning macro PerformPromiseThenImpl(
   promise.SetHasHandler();
 }
 
-transitioning javascript builtin PerformPromiseThenFunction(
-    js-implicit context: NativeContext, receiver: JSAny)(onFulfilled: JSAny,
-    onRejected: JSAny, resultCapability: JSAny): JSAny {
-  const jsPromise = Cast<JSPromise>(receiver) otherwise unreachable;
-  const callableOnFulfilled =
-      Cast<(Callable | Undefined)>(onFulfilled) otherwise unreachable;
-  const callableOnRejected =
-      Cast<(Callable | Undefined)>(onRejected) otherwise unreachable;
-  const resultPromise =
-      Cast<(JSPromise | Undefined)>(resultCapability) otherwise unreachable;
-
-  PerformPromiseThenImpl(
-      jsPromise, callableOnFulfilled, callableOnRejected, resultPromise);
-  return Undefined;
-}
-
 // https://tc39.es/ecma262/#sec-performpromisethen
 transitioning builtin PerformPromiseThen(
     implicit context: Context)(promise: JSPromise,
-    onFulfilled: Callable|Undefined, onRejected: Callable|Undefined,
+    onFulfilled: PromiseReactionHandler, onRejected: PromiseReactionHandler,
     resultPromise: JSPromise|Undefined): JSAny {
   PerformPromiseThenImpl(promise, onFulfilled, onRejected, resultPromise);
   return resultPromise;

@@ -219,10 +219,10 @@ TEST_F(InstructionTest, OperandInterference) {
       }
     }
   } else {
-    // Complex FP aliasing: sub-registers intefere with containing registers.
-    // Test sub-register indices which may not exist on the platform. This is
-    // necessary since the GapResolver may split large moves into smaller ones.
-    for (int i = 0; i < RegisterConfiguration::kMaxFPRegisters; ++i) {
+    // Complex FP aliasing: sub-registers interfere with containing registers.
+    // Only d0..d15 alias s0..s31; d16..d31 have no kFloat32 aliases.
+    const int kNumAliasedDoubles = RegisterConfiguration::kMaxFPRegisters / 2;
+    for (int i = 0; i < kNumAliasedDoubles; ++i) {
       EXPECT_TRUE(
           Interfere(LocationOperand::REGISTER, kFloat, i * 2, kDouble, i));
       EXPECT_TRUE(
@@ -232,15 +232,16 @@ TEST_F(InstructionTest, OperandInterference) {
       EXPECT_TRUE(
           Interfere(LocationOperand::REGISTER, kDouble, i, kFloat, i * 2 + 1));
 
-      for (int j = i + 1; j < RegisterConfiguration::kMaxFPRegisters; ++j) {
+      for (int j = 0; j < RegisterConfiguration::kMaxFPRegisters; ++j) {
+        if (j == i) continue;
         EXPECT_FALSE(
             Interfere(LocationOperand::REGISTER, kFloat, i * 2, kDouble, j));
         EXPECT_FALSE(Interfere(LocationOperand::REGISTER, kFloat, i * 2 + 1,
                                kDouble, j));
         EXPECT_FALSE(
-            Interfere(LocationOperand::REGISTER, kDouble, i, kFloat, j * 2));
-        EXPECT_FALSE(Interfere(LocationOperand::REGISTER, kDouble, i, kFloat,
-                               j * 2 + 1));
+            Interfere(LocationOperand::REGISTER, kDouble, j, kFloat, i * 2));
+        EXPECT_FALSE(Interfere(LocationOperand::REGISTER, kDouble, j, kFloat,
+                               i * 2 + 1));
       }
     }
   }
@@ -365,6 +366,41 @@ TEST_F(InstructionTest, PrepareInsertAfter) {
       CHECK(m_shifted.source().Equals(q0));
       CHECK(Contains(&shifted_eliminated, s128_top, q0));
     }
+
+    // A narrowing stack self-move (e.g., [fp_stack:top|s128] =
+    // [fp_stack:top|s256]) is not redundant before GapResolver: AddMove must
+    // preserve it, and PrepareInsertAfter must forward it from an earlier wide
+    // spill and eliminate the wide spill.
+    const int kSimd256Slots =
+        ElementSizeInPointers(MachineRepresentation::kSimd256);
+    CHECK_GT(kSimd256Slots, kSimd128Slots);
+    InstructionOperand y0 = AllocatedOperand(
+        LocationOperand::REGISTER, MachineRepresentation::kSimd256, 0);
+    InstructionOperand s256_slot =
+        AllocatedOperand(LocationOperand::STACK_SLOT,
+                         MachineRepresentation::kSimd256, kSimd256Slots - 1);
+    InstructionOperand s128_slot =
+        AllocatedOperand(LocationOperand::STACK_SLOT,
+                         MachineRepresentation::kSimd128, kSimd256Slots - 1);
+    MoveOperands m_narrowing(s256_slot, s128_slot);
+    CHECK(!m_narrowing.IsRedundant());
+    CHECK(m_narrowing.IsRedundantForCodegen());
+    CHECK(MoveOperands(s256_slot, s256_slot).IsRedundant());
+    CHECK(MoveOperands(s128_slot, s128_slot).IsRedundant());
+    if (kFPAliasing == AliasingKind::kOverlap) {
+      CHECK(MoveOperands(y0, q0).IsRedundant());
+    }
+
+    ParallelMove* pm_add = zone()->New<ParallelMove>(zone());
+    CHECK_NOT_NULL(pm_add->AddMove(s256_slot, s128_slot));
+    CHECK_NULL(pm_add->AddMove(s256_slot, s256_slot));
+
+    ZoneVector<MoveOperands*> narrowing_eliminated(zone());
+    std::vector<InstructionOperand> wide_spill = {s256_slot, y0};
+    ParallelMove* pm_wide = CreateParallelMove(wide_spill);
+    pm_wide->PrepareInsertAfter(&m_narrowing, &narrowing_eliminated);
+    CHECK(m_narrowing.source().Equals(y0));
+    CHECK(Contains(&narrowing_eliminated, s256_slot, y0));
   }
 }
 

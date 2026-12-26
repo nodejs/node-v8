@@ -3,13 +3,13 @@ module(
     version = "0.0.0",
 )
 
-bazel_dep(name = "bazel_skylib", version = "1.8.2")
-bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "rules_python", version = "1.7.0")
-bazel_dep(name = "platforms", version = "1.0.0")
-bazel_dep(name = "abseil-cpp", version = "20250814.1")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "abseil-cpp", version = "20260817.0")
 bazel_dep(name = "boringssl", version = "0.20260929.0")
-bazel_dep(name = "highway", version = "1.2.0")
+bazel_dep(name = "highway", version = "1.4.0")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
 pip.parse(
@@ -23,7 +23,8 @@ pip.parse(
 )
 use_repo(pip, "v8_python_deps")
 
-# Define the local LLVM toolchain repository
+# Define the local LLVM toolchain repository. Keep its Linux -isystem paths,
+# defines, and linker flags in sync with @llvm_toolchain_remote below.
 llvm_toolchain_repository = use_repo_rule("//bazel/toolchain:llvm_repository.bzl", "llvm_toolchain_repository")
 
 llvm_toolchain_repository(
@@ -31,14 +32,347 @@ llvm_toolchain_repository(
     path = "third_party/llvm-build/Release+Asserts",
     config_file_content = """
 load("@rules_cc//cc:defs.bzl", "CcToolchainConfigInfo", "cc_common")
+load("@bazel_tools//tools/cpp:cc_toolchain_config_lib.bzl", "feature", "flag_group", "flag_set", "tool_path", "variable_with_value")
+
+def _impl(ctx):
+    is_macos = ctx.attr.target_os == "macos"
+    macos_deployment_target = "13.0"
+    target_triple = (
+        "arm64-apple-macos" if ctx.attr.target_cpu == "darwin_arm64"
+        else "x86_64-apple-macos"
+    )
+    tool_paths = [
+        tool_path(name = "gcc", path = "bin/clang"),
+        tool_path(name = "ld", path = "bin/ld64.lld" if is_macos else "bin/lld"),
+        tool_path(name = "ar", path = "bin/llvm-ar"),
+        tool_path(name = "cpp", path = "bin/clang++"),
+        tool_path(name = "gcov", path = "{FALSE_BIN}"),
+        tool_path(name = "nm", path = "bin/llvm-nm"),
+        tool_path(name = "objdump", path = "bin/llvm-objdump"),
+        tool_path(name = "strip", path = "bin/llvm-strip"),
+    ]
+
+    compile_flags = (
+        [
+            "--target=" + target_triple,
+            "-isysroot",
+            "{MACOS_SDK_ROOT}",
+            "-mmacos-version-min=" + macos_deployment_target,
+            "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS",
+        ] if is_macos else [
+            "--sysroot={WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot",
+        ]
+    ) + [
+        "-nostdinc++",
+        "-isystem",
+        "{WORKSPACE_ROOT}/buildtools/third_party/libc++",
+        "-isystem",
+        "{WORKSPACE_ROOT}/third_party/libc++/src/include",
+        "-isystem",
+        "{WORKSPACE_ROOT}/third_party/libc++abi/src/include",
+        "-isystem",
+        "{WORKSPACE_ROOT}/third_party/libc++/src/src",
+        "-isystem",
+        "{WORKSPACE_ROOT}/third_party/llvm-libc/src",
+        "-D_LIBCPP_HARDENING_MODE_DEFAULT=_LIBCPP_HARDENING_MODE_NONE",
+        "-DLIBC_NAMESPACE=__llvm_libc_cr",
+    ]
+
+    linker_flags = [
+        "--target=" + target_triple,
+        "-isysroot",
+        "{MACOS_SDK_ROOT}",
+        "-mmacos-version-min=" + macos_deployment_target,
+        "-fuse-ld=lld",
+        "-nostdlib++",
+        "-lpthread",
+    ] if is_macos else [
+        "--sysroot={WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot",
+        "-fuse-ld=lld",
+        "-lm",
+        "-lpthread",
+    ]
+
+    features = [
+        feature(
+            name = "default_compile_flags",
+            enabled = True,
+            flag_sets = [
+                flag_set(
+                    actions = [
+                        "c-compile",
+                        "c++-compile",
+                        "c++-header-parsing",
+                        "c++-module-compile",
+                        "c++-module-codegen",
+                        "linkstamp-compile",
+                        "assemble",
+                        "preprocess-assemble",
+                    ],
+                    flag_groups = [
+                        flag_group(
+                            flags = compile_flags,
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        feature(
+            name = "default_linker_flags",
+            enabled = True,
+            flag_sets = [
+                flag_set(
+                    actions = [
+                        "c++-link-executable",
+                        "c++-link-dynamic-library",
+                        "c++-link-nodeps-dynamic-library",
+                    ],
+                    flag_groups = [
+                        flag_group(
+                            flags = linker_flags,
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    ]
+
+    if is_macos:
+        features.append(
+            feature(
+                name = "archiver_flags",
+                enabled = True,
+                flag_sets = [
+                    flag_set(
+                        actions = ["c++-link-static-library"],
+                        flag_groups = [
+                            flag_group(
+                                flags = ["rcsD", "%{output_execpath}"],
+                                expand_if_available = "output_execpath",
+                            ),
+                            flag_group(
+                                iterate_over = "libraries_to_link",
+                                flag_groups = [
+                                    flag_group(
+                                        flags = ["%{libraries_to_link.name}"],
+                                        expand_if_equal = variable_with_value(
+                                            name = "libraries_to_link.type",
+                                            value = "object_file",
+                                        ),
+                                    ),
+                                    flag_group(
+                                        flags = ["%{libraries_to_link.object_files}"],
+                                        iterate_over = "libraries_to_link.object_files",
+                                        expand_if_equal = variable_with_value(
+                                            name = "libraries_to_link.type",
+                                            value = "object_file_group",
+                                        ),
+                                    ),
+                                ],
+                                expand_if_available = "libraries_to_link",
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+    builtin_includes = [
+        "{WORKSPACE_ROOT}/buildtools/third_party/libc++",
+        "{WORKSPACE_ROOT}/third_party/libc++/src/include",
+        "{WORKSPACE_ROOT}/third_party/libc++abi/src/include",
+        "{WORKSPACE_ROOT}/third_party/libc++/src/src",
+        "{WORKSPACE_ROOT}/third_party/llvm-libc/src",
+        "{WORKSPACE_ROOT}/third_party/llvm-build/Release+Asserts/lib/clang/{CLANG_VERSION}/include",
+    ] + (
+        [
+            "{MACOS_SDK_ROOT}",
+        ] if is_macos else [
+            "{WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot/usr/include",
+            "{WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot/usr/local/include",
+        ]
+    )
+
+    return cc_common.create_cc_toolchain_config_info(
+        ctx = ctx,
+        toolchain_identifier = "local_clang_" + ctx.attr.target_cpu,
+        features = features,
+        cxx_builtin_include_directories = builtin_includes,
+        host_system_name = "local",
+        target_system_name = target_triple if is_macos else "local",
+        target_cpu = ctx.attr.target_cpu,
+        target_libc = "macosx" if is_macos else "unknown",
+        compiler = "clang",
+        abi_version = "unknown",
+        abi_libc_version = "unknown",
+        tool_paths = tool_paths,
+    )
+
+cc_toolchain_config = rule(
+    implementation = _impl,
+    attrs = {
+        "target_os": attr.string(default = "linux"),
+        "target_cpu": attr.string(default = "k8"),
+    },
+    provides = [CcToolchainConfigInfo],
+)
+""",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_toolchain")
+load(":cc_toolchain_config.bzl", "cc_toolchain_config")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "all_files",
+    srcs = glob(["**/*"]),
+)
+
+filegroup(name = "empty")
+
+cc_toolchain_config(
+    name = "k8_toolchain_config",
+    target_os = "linux",
+    target_cpu = "k8",
+)
+
+cc_toolchain(
+    name = "k8_toolchain",
+    all_files = ":all_files",
+    ar_files = ":all_files",
+    compiler_files = ":all_files",
+    dwp_files = ":empty",
+    linker_files = ":all_files",
+    objcopy_files = ":all_files",
+    strip_files = ":all_files",
+    supports_param_files = 0,
+    toolchain_config = ":k8_toolchain_config",
+    toolchain_identifier = "local_clang_k8",
+)
+
+toolchain(
+    name = "cc_toolchain_k8",
+    exec_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    toolchain = ":k8_toolchain",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+
+cc_toolchain_config(
+    name = "darwin_arm64_toolchain_config",
+    target_os = "macos",
+    target_cpu = "darwin_arm64",
+)
+
+cc_toolchain(
+    name = "darwin_arm64_toolchain",
+    all_files = ":all_files",
+    ar_files = ":all_files",
+    compiler_files = ":all_files",
+    dwp_files = ":empty",
+    linker_files = ":all_files",
+    objcopy_files = ":all_files",
+    strip_files = ":all_files",
+    supports_param_files = 0,
+    toolchain_config = ":darwin_arm64_toolchain_config",
+    toolchain_identifier = "local_clang_darwin_arm64",
+)
+
+toolchain(
+    name = "cc_toolchain_darwin_arm64",
+    exec_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:macos",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:macos",
+    ],
+    toolchain = ":darwin_arm64_toolchain",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+
+cc_toolchain_config(
+    name = "darwin_x86_64_toolchain_config",
+    target_os = "macos",
+    target_cpu = "darwin_x86_64",
+)
+
+cc_toolchain(
+    name = "darwin_x86_64_toolchain",
+    all_files = ":all_files",
+    ar_files = ":all_files",
+    compiler_files = ":all_files",
+    dwp_files = ":empty",
+    linker_files = ":all_files",
+    objcopy_files = ":all_files",
+    strip_files = ":all_files",
+    supports_param_files = 0,
+    toolchain_config = ":darwin_x86_64_toolchain_config",
+    toolchain_identifier = "local_clang_darwin_x86_64",
+)
+
+toolchain(
+    name = "cc_toolchain_darwin_x86_64",
+    exec_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:macos",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:macos",
+    ],
+    toolchain = ":darwin_x86_64_toolchain",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+""",
+)
+
+register_toolchains(
+    "@llvm_toolchain//:cc_toolchain_k8",
+    "@llvm_toolchain//:cc_toolchain_darwin_arm64",
+    "@llvm_toolchain//:cc_toolchain_darwin_x86_64",
+)
+
+# Hermetic, execroot-relative LLVM toolchain and platform for Remote Build
+# Execution (--config=remote). Kept separate from @llvm_toolchain (and not
+# registered by default) so local linux-sandbox builds do not symlink thousands
+# of sysroot and libc++ headers into every CppCompile sandbox. Keep its
+# -isystem paths, defines, and linker flags in sync with the Linux branch of
+# @llvm_toolchain above. Fetched lazily, so normal macOS builds are unaffected,
+# but `bazel fetch --all`, `bazel vendor`, or queries reaching this repo will
+# fail on checkouts without build/linux/debian_bullseye_amd64-sysroot.
+llvm_toolchain_repository(
+    name = "llvm_toolchain_remote",
+    path = "third_party/llvm-build/Release+Asserts",
+    container_image_file = "build/config/siso/backend_config/google.star",
+    extra_symlinks = {
+        "sysroot": "build/linux/debian_bullseye_amd64-sysroot",
+        "buildtools_libcxx": "buildtools/third_party/libc++",
+        "libcxx": "third_party/libc++",
+        "libcxxabi": "third_party/libc++abi",
+        "llvm_libc": "third_party/llvm-libc",
+    },
+    config_file_content = """
+load("@rules_cc//cc:defs.bzl", "CcToolchainConfigInfo", "cc_common")
 load("@bazel_tools//tools/cpp:cc_toolchain_config_lib.bzl", "feature", "flag_group", "flag_set", "tool_path")
 
 def _impl(ctx):
+    # Derive the execroot-relative repo prefix at analysis time so it works with
+    # both external/<name> and --experimental_sibling_repository_layout.
+    repo_path = ctx.label.workspace_root
     tool_paths = [
         tool_path(name = "gcc", path = "bin/clang"),
         tool_path(name = "ld", path = "bin/lld"),
         tool_path(name = "ar", path = "bin/llvm-ar"),
         tool_path(name = "cpp", path = "bin/clang++"),
+        # Path inside the Linux RBE container (not the host OS's false binary).
         tool_path(name = "gcov", path = "/bin/false"),
         tool_path(name = "nm", path = "bin/llvm-nm"),
         tool_path(name = "objdump", path = "bin/llvm-objdump"),
@@ -64,18 +398,20 @@ def _impl(ctx):
                     flag_groups = [
                         flag_group(
                             flags = [
-                                "--sysroot={WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot",
+                                "-no-canonical-prefixes",
+                                "-ffile-compilation-dir=.",
+                                "-resource-dir=" + repo_path + "/lib/clang/{CLANG_VERSION}",
                                 "-nostdinc++",
                                 "-isystem",
-                                "{WORKSPACE_ROOT}/buildtools/third_party/libc++",
+                                repo_path + "/buildtools_libcxx",
                                 "-isystem",
-                                "{WORKSPACE_ROOT}/third_party/libc++/src/include",
+                                repo_path + "/libcxx/src/include",
                                 "-isystem",
-                                "{WORKSPACE_ROOT}/third_party/libc++abi/src/include",
+                                repo_path + "/libcxxabi/src/include",
                                 "-isystem",
-                                "{WORKSPACE_ROOT}/third_party/libc++/src/src",
+                                repo_path + "/libcxx/src/src",
                                 "-isystem",
-                                "{WORKSPACE_ROOT}/third_party/llvm-libc/src",
+                                repo_path + "/llvm_libc/src",
                                 "-D_LIBCPP_HARDENING_MODE_DEFAULT=_LIBCPP_HARDENING_MODE_NONE",
                                 "-DLIBC_NAMESPACE=__llvm_libc_cr",
                             ],
@@ -97,7 +433,7 @@ def _impl(ctx):
                     flag_groups = [
                         flag_group(
                             flags = [
-                                "--sysroot={WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot",
+                                "-no-canonical-prefixes",
                                 "-fuse-ld=lld",
                                 "-lm",
                                 "-lpthread",
@@ -111,17 +447,20 @@ def _impl(ctx):
 
     return cc_common.create_cc_toolchain_config_info(
         ctx = ctx,
-        toolchain_identifier = "local_clang",
+        toolchain_identifier = "remote_clang",
         features = features,
+        builtin_sysroot = repo_path + "/sysroot",
+        # Relative entries are resolved against this toolchain's package
+        # directory by rules_cc; %sysroot% expands to builtin_sysroot.
         cxx_builtin_include_directories = [
-            "{WORKSPACE_ROOT}/buildtools/third_party/libc++",
-            "{WORKSPACE_ROOT}/third_party/libc++/src/include",
-            "{WORKSPACE_ROOT}/third_party/libc++abi/src/include",
-            "{WORKSPACE_ROOT}/third_party/libc++/src/src",
-            "{WORKSPACE_ROOT}/third_party/llvm-libc/src",
-            "{WORKSPACE_ROOT}/third_party/llvm-build/Release+Asserts/lib/clang/24/include",
-            "{WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot/usr/include",
-            "{WORKSPACE_ROOT}/build/linux/debian_bullseye_amd64-sysroot/usr/local/include",
+            "buildtools_libcxx",
+            "libcxx/src/include",
+            "libcxxabi/src/include",
+            "libcxx/src/src",
+            "llvm_libc/src",
+            "lib/clang/{CLANG_VERSION}/include",
+            "%sysroot%/usr/include",
+            "%sysroot%/usr/local/include",
         ],
         host_system_name = "local",
         target_system_name = "local",
@@ -146,8 +485,102 @@ load(":cc_toolchain_config.bzl", "cc_toolchain_config")
 package(default_visibility = ["//visibility:public"])
 
 filegroup(
+    name = "compiler_files",
+    srcs = [
+        "bin/clang",
+        "bin/clang++",
+    ] + glob(
+        ["buildtools_libcxx/**"],
+        # Exclude non-header files so edits do not bust remote compile caches.
+        exclude = ["**/*.gn", "**/*.gni", "**/*.py", "**/OWNERS"],
+        allow_empty = False,
+    ) + glob(
+        [
+            "lib/clang/{CLANG_VERSION}/include/**",
+            "lib/clang/{CLANG_VERSION}/share/**",
+            "libcxx/src/include/**",
+            "libcxxabi/src/include/**",
+            "libcxx/src/src/**/*.h",
+            "libcxx/src/src/**/*.ipp",
+            # Deliberately minimal subset of llvm_libc/src/** to keep
+            # per-action Merkle trees small; add subdirectories here if a
+            # libc++/llvm-libc roll starts including them.
+            "llvm_libc/src/shared/**",
+            "llvm_libc/src/src/__support/**",
+            "llvm_libc/src/hdr/**",
+            "llvm_libc/src/include/**",
+            "llvm_libc/src/config/**",
+            "sysroot/usr/include/**",
+            "sysroot/usr/lib/**/*.h",
+            "sysroot/usr/lib/gcc/*/*/crtbegin.o",
+        ],
+        allow_empty = False,
+    ),
+)
+
+_SYSROOT_LIB_DIRS = [
+    "sysroot/lib",
+    "sysroot/lib64",
+    "sysroot/lib/*-linux-gnu*",
+    "sysroot/usr/lib",
+    "sysroot/usr/lib/*-linux-gnu*",
+    "sysroot/usr/lib/gcc/*/*",
+]
+
+_REQUIRED_LINKER_GLOBS = [
+    "lib/clang/{CLANG_VERSION}/lib/x86_64-unknown-linux-gnu/**",
+    "sysroot/lib/*-linux-gnu*/*.so",
+    "sysroot/lib/*-linux-gnu*/*.so.*",
+    "sysroot/usr/lib/*-linux-gnu*/*.so",
+    "sysroot/usr/lib/*-linux-gnu*/*.so.*",
+    "sysroot/usr/lib/*-linux-gnu*/*.o",
+    "sysroot/usr/lib/*-linux-gnu*/*.a",
+    "sysroot/usr/lib/gcc/*/*/*.so",
+    "sysroot/usr/lib/gcc/*/*/*.o",
+    "sysroot/usr/lib/gcc/*/*/*.a",
+]
+
+_OPTIONAL_LINKER_GLOBS = [
+    p
+    for d in _SYSROOT_LIB_DIRS
+    for p in ["%s/%s" % (d, ext) for ext in ["*.so", "*.so.*", "*.o", "*.a"]]
+    if p not in _REQUIRED_LINKER_GLOBS
+]
+
+filegroup(
+    name = "linker_files",
+    srcs = [
+        "bin/clang",
+        "bin/clang++",
+        "bin/ld.lld",
+        "bin/lld",
+    ] + glob(
+        _REQUIRED_LINKER_GLOBS,
+        allow_empty = False,
+    ) + glob(
+        _OPTIONAL_LINKER_GLOBS,
+        allow_empty = True,
+    ),
+)
+
+filegroup(
+    name = "ar_files",
+    srcs = ["bin/llvm-ar"],
+)
+
+filegroup(
+    name = "strip_files",
+    srcs = ["bin/llvm-strip"],
+)
+
+filegroup(
     name = "all_files",
-    srcs = glob(["**/*"]),
+    srcs = [
+        ":ar_files",
+        ":compiler_files",
+        ":linker_files",
+        ":strip_files",
+    ],
 )
 
 filegroup(name = "empty")
@@ -157,15 +590,15 @@ cc_toolchain_config(name = "k8_toolchain_config")
 cc_toolchain(
     name = "k8_toolchain",
     all_files = ":all_files",
-    ar_files = ":all_files",
-    compiler_files = ":all_files",
+    ar_files = ":ar_files",
+    compiler_files = ":compiler_files",
     dwp_files = ":empty",
-    linker_files = ":all_files",
-    objcopy_files = ":all_files",
-    strip_files = ":all_files",
+    linker_files = ":linker_files",
+    objcopy_files = ":empty",
+    strip_files = ":strip_files",
     supports_param_files = 0,
     toolchain_config = ":k8_toolchain_config",
-    toolchain_identifier = "local_clang",
+    toolchain_identifier = "remote_clang",
 )
 
 toolchain(
@@ -181,22 +614,29 @@ toolchain(
     toolchain = ":k8_toolchain",
     toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
 )
+
+# Matches build/config/siso/backend_config/google.star (image digest is
+# populated by llvm_toolchain_repository so it stays in sync with Siso).
+platform(
+    name = "rbe_linux_x64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    exec_properties = {
+        "OSFamily": "Linux",
+        "container-image": "{CONTAINER_IMAGE}",
+        "label:action_default": "1",
+    },
+)
 """,
 )
-
-register_toolchains("@llvm_toolchain//:cc_toolchain_k8")
 
 # Define local repository for libc++ from third_party sources
 libcxx_repository = use_repo_rule("//bazel/toolchain:libcxx_repository.bzl", "libcxx_repository")
 
 libcxx_repository(
     name = "libcxx",
-)
-
-single_version_override(
-    module_name = "highway",
-    patches = ["//bazel/patches:highway_rules_cc.patch"],
-    patch_strip = 1,
 )
 
 local_path_override(

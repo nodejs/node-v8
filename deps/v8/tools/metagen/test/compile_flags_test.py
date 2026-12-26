@@ -12,10 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-# Only this file's directory is on sys.path when it runs as a script,
-# so the `metagen` package is not importable yet. Import through it
-# anyway, so the patches below land on the module object metagen.py
-# holds.
+# Run as a script, only this file's directory is on sys.path. Import
+# through the `metagen` package, so that the patches below apply to the
+# modules that metagen.py uses.
 _TOOLS = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _TOOLS not in sys.path:
@@ -184,8 +183,8 @@ class FilterTest(unittest.TestCase):
 
   def test_drops_clang_modules_family(self):
     # A use_clang_modules build passes all of these. -fbuiltin-module-map
-    # is the easy one to miss: it names no path, so it does nothing until
-    # the resource dir actually has builtin headers in it.
+    # has no path argument and only has an effect if the resource dir has
+    # builtin headers.
     modules_flags = [
         '-fmodules',
         '-fmodule-map-file=/x/module.modulemap',
@@ -212,7 +211,7 @@ class BazelCompileFlagsTest(unittest.TestCase):
   ARGUMENTS = [
       'clang++',
       '-c',
-      'harvest-driver.cc',
+      'parse-driver.cc',
       '-o',
       'driver.o',
       '-MMD',
@@ -233,7 +232,7 @@ class BazelCompileFlagsTest(unittest.TestCase):
   def entry(self, **overrides):
     entry = {
         'directory': '/build',
-        'file': 'harvest-driver.cc',
+        'file': 'parse-driver.cc',
         'arguments': list(self.ARGUMENTS),
     }
     entry.update(overrides)
@@ -243,8 +242,8 @@ class BazelCompileFlagsTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       flags, cwd = compile_flags.get_compile_args_from_file(
           self.write(tmp, [self.entry()]))
-    # argv[0], the input file, the compile/dep/output flags, the plugin
-    # and backend pairs and the instrumentation families all go.
+    # The compiler path, the input file and all flags that _filter drops
+    # are gone.
     self.assertEqual(flags,
                      ['-DV8_ENABLE_SANDBOX', '-I../../include', '-std=c++20'])
     self.assertEqual(cwd, '/build')
@@ -254,7 +253,7 @@ class BazelCompileFlagsTest(unittest.TestCase):
       entry = self.entry(arguments=['clang-cl.exe', '/std:c++20', '/WX'])
       flags, _ = compile_flags.get_compile_args_from_file(
           self.write(tmp, [entry]))
-    # /WX would escalate libclang's own warnings into errors.
+    # With /WX, libclang's own warnings would be errors.
     self.assertEqual(flags, ['/std:c++20'])
 
   def test_response_file_is_rejected(self):
@@ -265,12 +264,12 @@ class BazelCompileFlagsTest(unittest.TestCase):
     self.assertIn('response file', str(e.exception))
 
   def test_a_command_string_is_rejected(self):
-    # A `command` string would need the shell tokenization this path
-    # deliberately lacks.
+    # A `command` string would have to be tokenized, which is not
+    # supported.
     with tempfile.TemporaryDirectory() as tmp:
       entry = self.entry()
       del entry['arguments']
-      entry['command'] = 'clang++ -c harvest-driver.cc'
+      entry['command'] = 'clang++ -c parse-driver.cc'
       with self.assertRaises(RuntimeError) as e:
         compile_flags.get_compile_args_from_file(self.write(tmp, [entry]))
     self.assertIn('no `arguments` array', str(e.exception))
@@ -281,6 +280,72 @@ class BazelCompileFlagsTest(unittest.TestCase):
       with self.assertRaises(RuntimeError) as e:
         compile_flags.get_compile_args_from_file(path)
     self.assertIn('one-entry list', str(e.exception))
+
+  def test_xcode_placeholders_left_alone_by_default(self):
+    # Linux-hosted Apple cross-compilers can emit -iframework__BAZEL_XCODE_*
+    # without running under Xcode or setting SDKROOT/DEVELOPER_DIR.
+    with tempfile.TemporaryDirectory() as tmp, \
+         mock.patch.dict(os.environ, {}, clear=True):
+      entry = self.entry(arguments=[
+          'clang++',
+          '-iframework__BAZEL_XCODE_SDKROOT__/System/Library/Frameworks',
+      ])
+      flags, _ = compile_flags.get_compile_args_from_file(
+          self.write(tmp, [entry]))
+    self.assertEqual(
+        flags, ['-iframework__BAZEL_XCODE_SDKROOT__/System/Library/Frameworks'])
+
+  def test_xcode_placeholders_expanded_from_env(self):
+    env = {
+        'DEVELOPER_DIR': '/Applications/Xcode Beta.app/Contents/Developer',
+        'SDKROOT': '/SDKs/iPhoneOS.sdk',
+    }
+    with tempfile.TemporaryDirectory() as tmp, \
+         mock.patch.dict(os.environ, env, clear=True):
+      entry = self.entry(arguments=[
+          'wrapped_clang',
+          '--sysroot',
+          '__BAZEL_XCODE_SDKROOT__',
+          '-isysroot',
+          '__BAZEL_XCODE_SDKROOT__',
+          '-iframework__BAZEL_XCODE_DEVELOPER_DIR__/Platforms',
+      ])
+      flags, _ = compile_flags.get_compile_args_from_file(
+          self.write(tmp, [entry]), expand_xcode_placeholders=True)
+    self.assertEqual(flags, [
+        '--sysroot',
+        '/SDKs/iPhoneOS.sdk',
+        '-isysroot',
+        '/SDKs/iPhoneOS.sdk',
+        '-iframework/Applications/Xcode Beta.app/Contents/Developer/Platforms',
+    ])
+
+  def test_xcode_placeholder_missing_env_raises(self):
+    for placeholder, env_var in (
+        ('__BAZEL_XCODE_SDKROOT__', 'SDKROOT'),
+        ('__BAZEL_XCODE_DEVELOPER_DIR__', 'DEVELOPER_DIR'),
+    ):
+      for env in ({}, {env_var: ''}):
+        with self.subTest(env_var=env_var, env=env), \
+             tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, env, clear=True):
+          entry = self.entry(arguments=['wrapped_clang', f'-I{placeholder}'])
+          with self.assertRaises(RuntimeError) as e:
+            compile_flags.get_compile_args_from_file(
+                self.write(tmp, [entry]), expand_xcode_placeholders=True)
+          self.assertIn(env_var, str(e.exception))
+
+  def test_xcode_placeholder_in_dropped_flag_does_not_require_env(self):
+    with tempfile.TemporaryDirectory() as tmp, \
+         mock.patch.dict(os.environ, {}, clear=True):
+      entry = self.entry(arguments=[
+          'wrapped_clang',
+          '-fmodule-map-file=__BAZEL_XCODE_DEVELOPER_DIR__/module.modulemap',
+          '-std=c++20',
+      ])
+      flags, _ = compile_flags.get_compile_args_from_file(
+          self.write(tmp, [entry]), expand_xcode_placeholders=True)
+    self.assertEqual(flags, ['-std=c++20'])
 
 
 if __name__ == '__main__':

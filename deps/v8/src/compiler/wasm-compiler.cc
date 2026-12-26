@@ -4,16 +4,15 @@
 
 #include "src/compiler/wasm-compiler.h"
 
+#include <limits>
 #include <memory>
 #include <optional>
 
 #include "src/base/small-vector.h"
 #include "src/base/vector.h"
 #include "src/codegen/assembler.h"
-#include "src/codegen/compiler.h"
 #include "src/codegen/interface-descriptors-inl.h"
 #include "src/codegen/machine-type.h"
-#include "src/codegen/optimized-compilation-info.h"
 #include "src/compiler/access-builder.h"
 #include "src/compiler/backend/code-generator.h"
 #include "src/compiler/backend/instruction-selector.h"
@@ -31,13 +30,13 @@
 #include "src/compiler/pipeline.h"
 #include "src/compiler/turbofan-graph-visualizer.h"
 #include "src/compiler/turbofan-graph.h"
-#include "src/compiler/turboshaft/wasm-turboshaft-compiler.h"
 #include "src/compiler/wasm-call-descriptors.h"
 #include "src/compiler/wasm-compiler-definitions.h"
 #include "src/compiler/wasm-graph-assembler.h"
 #include "src/compiler/wasm-inlining-into-js.h"
 #include "src/compiler/write-barrier-kind.h"
 #include "src/execution/simulator-base.h"
+#include "src/flags/flags.h"
 #include "src/heap/factory.h"
 #include "src/logging/counters.h"
 #include "src/objects/code-kind.h"
@@ -46,7 +45,6 @@
 #include "src/objects/name.h"
 #include "src/objects/string.h"
 #include "src/roots/roots.h"
-#include "src/tracing/trace-event.h"
 #include "src/trap-handler/trap-handler.h"
 #include "src/wasm/code-space-access.h"
 #include "src/wasm/compilation-environment-inl.h"
@@ -100,12 +98,15 @@ bool TryWasmInlining(int fct_index, wasm::NativeModule* native_module,
     TRACE("- not inlining: function is imported");
     return false;
   }
-  if (native_module->compilation_state()->detected_features().has_shared()) {
+  if (v8_flags.wasm_shared || native_module->enabled_features().has_shared()) {
     // The Turbofan Wasm code has not been updated to support the experimental
-    // shared-everything feature. It is unlikely that it will become
+    // shared-everything feature. Even if this module does not use shared types
+    // itself, another module in the same isolate can pass a shared Wasm object
+    // via externref/anyref, where abstract casts (e.g. ref.cast array) must
+    // reject shared objects. It is unlikely that it will become
     // non-experimental any time soon while we plan to remove the Turbofan code
     // soon.
-    TRACE("- not inlining: module uses experimental 'shared' feature");
+    TRACE("- not inlining: experimental 'shared' feature is enabled");
     return false;
   }
   base::Vector<const uint8_t> bytes(native_module->wire_bytes().SubVector(
@@ -451,11 +452,24 @@ class WasmWrapperGraphBuilder {
     for (int i = 0; i < wasm_param_count; ++i) {
       Node* wasm_param = params[i];
 
+      wasm::ValueKind param_kind = wrapper_sig_->GetParam(i).kind();
+      // Canonicalize NaN bits for differential fuzzing (crbug.com/597906360).
+      if (V8_UNLIKELY(v8_flags.correctness_fuzzer_suppressions) &&
+          (param_kind == wasm::kF32 || param_kind == wasm::kF64)) {
+        auto done = gasm_.MakeLabel(MachineRepresentation::kFloat64);
+        gasm_.GotoIf(gasm_.Float64Equal(wasm_param, wasm_param), &done,
+                     wasm_param);
+        gasm_.Goto(&done, gasm_.Float64Constant(
+                              std::numeric_limits<double>::quiet_NaN()));
+        gasm_.Bind(&done);
+        wasm_param = done.PhiAt(0);
+      }
+
       // For Float32 parameters
       // we set UseInfo::CheckedNumberOrOddballAsFloat64 in
       // simplified-lowering and we need to add here a conversion from Float64
       // to Float32.
-      if (wrapper_sig_->GetParam(i).kind() == wasm::kF32) {
+      if (param_kind == wasm::kF32) {
         wasm_param = gasm_.TruncateFloat64ToFloat32(wasm_param);
       }
 
@@ -498,11 +512,14 @@ void BuildInlinedJSToWasmWrapper(Zone* zone, MachineGraph* mcgraph,
   builder.BuildJSToWasmWrapper(frame_state, implicit_arg, call_target);
 }
 
-std::unique_ptr<OptimizedCompilationJob> NewJSToWasmCompilationJob(
-    Isolate* isolate, const wasm::CanonicalSig* sig) {
-  wasm::WrapperCompilationInfo info{.code_kind = CodeKind::JS_TO_WASM_FUNCTION};
-  return Pipeline::NewWasmTurboshaftWrapperCompilationJob(
-      isolate, sig, info, WasmExportedFunction::GetDebugName(sig),
+DirectHandle<Code> CompileJSToWasmWrapper(Isolate* isolate,
+                                          const wasm::CanonicalSig* sig) {
+  DCHECK(!v8_flags.wasm_jitless);
+
+  WasmDetailedTraceScope trace_scope("wasm.CompileJSToWasmWrapper");
+  std::unique_ptr<char[]> debug_name = WasmExportedFunction::GetDebugName(sig);
+  return Pipeline::GenerateWasmHeapWrapper(
+      isolate, sig, CodeKind::JS_TO_WASM_FUNCTION, debug_name.get(),
       WasmAssemblerOptions());
 }
 
@@ -514,8 +531,7 @@ wasm::WasmCompilationResult CompileWasmImportCallWrapper(
   DCHECK_NE(wasm::ImportCallKind::kReexportedJSFunction, kind);
   DCHECK_NE(wasm::ImportCallKind::kWasmToJSFastApi, kind);
 
-  TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
-              "wasm.CompileWasmImportCallWrapper");
+  WasmDetailedTraceScope trace_scope("wasm.CompileWasmImportCallWrapper");
   base::TimeTicks start_time;
   if (V8_UNLIKELY(v8_flags.trace_wasm_compilation_times)) {
     start_time = base::TimeTicks::Now();
@@ -529,7 +545,7 @@ wasm::WasmCompilationResult CompileWasmImportCallWrapper(
   PrintSignature(base::VectorOf(func_name, kMaxNameLen) + name_prefix_len, sig,
                  '-');
 
-  auto result = Pipeline::GenerateCodeForWasmNativeStubFromTurboshaft(
+  auto result = Pipeline::GenerateWasmNativeWrapper(
       sig,
       wasm::WrapperCompilationInfo{CodeKind::WASM_TO_JS_FUNCTION, kind,
                                    expected_arity, suspend},
@@ -548,8 +564,7 @@ wasm::WasmCompilationResult CompileWasmImportCallWrapper(
 
 wasm::WasmCompilationResult CompileWasmStackEntryWrapper(
     const wasm::CanonicalSig* sig) {
-  TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
-              "wasm.CompileWasmStackEntryWrapper");
+  WasmDetailedTraceScope trace_scope("wasm.CompileWasmStackEntryWrapper");
   base::TimeTicks start_time;
   if (V8_UNLIKELY(v8_flags.trace_wasm_compilation_times)) {
     start_time = base::TimeTicks::Now();
@@ -561,10 +576,9 @@ wasm::WasmCompilationResult CompileWasmStackEntryWrapper(
   int name_prefix_len =
       SNPrintF(base::ArrayVector(func_name), "wasm-continuation-");
   PrintSignature(base::ArrayVector(func_name) + name_prefix_len, sig, '-');
-  wasm::WasmCompilationResult result =
-      Pipeline::GenerateCodeForWasmNativeStubFromTurboshaft(
-          sig, wasm::WrapperCompilationInfo{CodeKind::WASM_STACK_ENTRY},
-          func_name, WasmStubAssemblerOptions());
+  wasm::WasmCompilationResult result = Pipeline::GenerateWasmNativeWrapper(
+      sig, wasm::WrapperCompilationInfo{CodeKind::WASM_STACK_ENTRY}, func_name,
+      WasmStubAssemblerOptions());
 
   if (V8_UNLIKELY(v8_flags.trace_wasm_compilation_times)) {
     base::TimeDelta time = base::TimeTicks::Now() - start_time;
@@ -579,20 +593,18 @@ wasm::WasmCompilationResult CompileWasmStackEntryWrapper(
 
 wasm::WasmCompilationResult CompileWasmCapiCallWrapper(
     const wasm::CanonicalSig* sig) {
-  TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
-              "wasm.CompileWasmCapiFunction");
+  WasmDetailedTraceScope trace_scope("wasm.CompileWasmCapiFunction");
 
-  return Pipeline::GenerateCodeForWasmNativeStubFromTurboshaft(
+  return Pipeline::GenerateWasmNativeWrapper(
       sig, wasm::WrapperCompilationInfo{CodeKind::WASM_TO_CAPI_FUNCTION},
       "WasmCapiCall", WasmStubAssemblerOptions());
 }
 
 wasm::WasmCompilationResult CompileWasmJSFastCallWrapper(
     const wasm::CanonicalSig* sig, DirectHandle<JSReceiver> callable) {
-  TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
-              "wasm.CompileWasmJSFastCallWrapper");
+  WasmDetailedTraceScope trace_scope("wasm.CompileWasmJSFastCallWrapper");
 
-  return Pipeline::GenerateCodeForWasmNativeStubFromTurboshaft(
+  return Pipeline::GenerateWasmNativeWrapper(
       sig,
       wasm::WrapperCompilationInfo{CodeKind::WASM_TO_JS_FUNCTION,
                                    wasm::ImportCallKind::kWasmToJSFastApi, 0,
@@ -606,23 +618,13 @@ Handle<Code> CompileCWasmEntry(Isolate* isolate,
 
   // Build a name in the form "c-wasm-entry:<params>:<returns>".
   constexpr size_t kMaxNameLen = 128;
-  constexpr size_t kNamePrefixLen = 13;
-  auto name_buffer = std::unique_ptr<char[]>(new char[kMaxNameLen]);
-  memcpy(name_buffer.get(), "c-wasm-entry:", kNamePrefixLen);
-  PrintSignature(
-      base::VectorOf(name_buffer.get(), kMaxNameLen) + kNamePrefixLen, sig);
+  char func_name[kMaxNameLen];
+  int name_prefix_len = SNPrintF(base::ArrayVector(func_name), "c-wasm-entry:");
+  PrintSignature(base::ArrayVector(func_name) + name_prefix_len, sig);
 
-  // Run the compilation job synchronously.
-  std::unique_ptr<turboshaft::TurboshaftCompilationJob> job(
-      Pipeline::NewWasmTurboshaftWrapperCompilationJob(
-          isolate, sig, wasm::WrapperCompilationInfo{CodeKind::C_WASM_ENTRY},
-          std::move(name_buffer), AssemblerOptions::Default(isolate)));
-
-  CHECK_NE(job->ExecuteJob(isolate->counters()->runtime_call_stats(), nullptr),
-           CompilationJob::FAILED);
-  CHECK_NE(job->FinalizeJob(isolate), CompilationJob::FAILED);
-
-  return job->compilation_info()->code();
+  return Pipeline::GenerateWasmHeapWrapper(isolate, sig, CodeKind::C_WASM_ENTRY,
+                                           func_name,
+                                           AssemblerOptions::Default(isolate));
 }
 
 AssemblerOptions WasmAssemblerOptions() {

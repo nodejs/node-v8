@@ -107,6 +107,17 @@ void DecompressionAnalyzer::ProcessOperation(const Operation& op) {
       }
       break;
     }
+    case Opcode::kStorePair: {
+      auto& store = op.Cast<StorePairOp>();
+      MarkAsNeedsDecompression(store.base());
+      if (!store.first_rep.IsCompressibleTagged()) {
+        MarkAsNeedsDecompression(store.first());
+      }
+      if (!store.second_rep.IsCompressibleTagged()) {
+        MarkAsNeedsDecompression(store.second());
+      }
+      break;
+    }
     case Opcode::kFrameState:
       // The deopt code knows how to handle compressed inputs.
       break;
@@ -192,6 +203,14 @@ void DecompressionAnalyzer::ProcessOperation(const Operation& op) {
       break;
     }
 #ifdef V8_ENABLE_SANDBOX
+    case Opcode::kDecompressTagged: {
+      if (!NeedsDecompression(op)) {
+        candidates.push_back(graph.Index(op));
+      }
+      // DecompressTaggedOp only reads the lower 32 bits of its input, so its
+      // input never needs decompression.
+      break;
+    }
     case Opcode::kParameter: {
       if (!is_wasm) break;
       const ParameterOp& param = op.Cast<ParameterOp>();
@@ -315,6 +334,13 @@ void RunDecompressionOptimization(Graph& graph, Zone* phase_zone,
         break;
       }
 #ifdef V8_ENABLE_SANDBOX
+      case Opcode::kDecompressTagged: {
+        auto& decompress = op.Cast<DecompressTaggedOp>();
+        DCHECK_EQ(decompress.rep, any_of(RegisterRepresentation::Tagged(),
+                                         RegisterRepresentation::Compressed()));
+        decompress.rep = RegisterRepresentation::Compressed();
+        break;
+      }
       case Opcode::kParameter: {
         DCHECK(is_wasm);
         auto& param = op.Cast<ParameterOp>();

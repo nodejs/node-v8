@@ -23,13 +23,10 @@
 #include "src/objects/js-date-time-format-inl.h"
 #ifdef V8_TEMPORAL_SUPPORT
 #include "src/objects/js-temporal-objects-inl.h"
-#if __has_include("temporal/AnyCalendarKind.hpp")
+#include "src/objects/js-temporal-zoneinfo64.h"
 #include "temporal/AnyCalendarKind.hpp"
 #include "temporal/Instant.hpp"
-#else
-#include "temporal_rs/AnyCalendarKind.hpp"
-#include "temporal_rs/Instant.hpp"
-#endif
+#include "temporal/TimeZone.hpp"
 #endif  // V8_TEMPORAL_SUPPORT
 #include "src/objects/managed-inl.h"
 #include "src/objects/object-conversions-inl.h"
@@ -103,7 +100,21 @@ JSDateTimeFormat::HourCycle DefaultHourCycle12(
       defaultHourCycle == JSDateTimeFormat::HourCycle::kH12) {
     return defaultHourCycle;
   }
-  if (std::strcmp(locale.getCountry(), "JP") == 0) {
+  const char* country = locale.getCountry();
+  icu::Locale max_locale;
+  if (country[0] == '\0') {
+    // Match ICU's DateTimePatternGenerator::getAllowedHourFormats by
+    // maximizing the locale when no region subtag is present (e.g., "ja" ->
+    // "ja-Jpan-JP"). Use the base name to avoid ICU's locale length limit
+    // with long extensions.
+    max_locale = icu::Locale::createFromName(locale.getBaseName());
+    UErrorCode status = U_ZERO_ERROR;
+    max_locale.addLikelySubtags(status);
+    if (U_SUCCESS(status)) {
+      country = max_locale.getCountry();
+    }
+  }
+  if (std::strcmp(country, "JP") == 0) {
     return JSDateTimeFormat::HourCycle::kH11;
   }
   return JSDateTimeFormat::HourCycle::kH12;
@@ -756,7 +767,9 @@ MaybeDirectHandle<JSObject> JSDateTimeFormat::ResolvedOptions(
   // 5.b.i. Let hc be dtf.[[HourCycle]].
   HourCycle hc = date_time_format->hour_cycle();
 
-  if (hc != HourCycle::kUndefined) {
+  if (hc != HourCycle::kUndefined &&
+      (date_time_format->time_style() != DateTimeStyle::kUndefined ||
+       Hour::decode(date_time_format->explicit_components_in_options()))) {
     Maybe<bool> maybe_create_hour_cycle = JSReceiver::CreateDataProperty(
         isolate, options, factory->hourCycle_string(),
         date_time_format->HourCycleAsString(isolate), Just(kDontThrow));
@@ -1294,13 +1307,11 @@ icu::UnicodeString AdjustDateTimeStyleFormat(
 // https://www.unicode.org/reports/tr35/tr35-dates.html#table-date-field-symbol-table
 enum Inherit { kAll, kRelevant };
 enum EraOp { kCopyEra, kIgnoreEra };
-enum HourCycleOp { kCopyHourCycle, kIgnoreHourCycle };
 icu::UnicodeString GetDateTimeFormat(const icu::UnicodeString& options,
                                      int32_t explicit_components_in_options,
                                      const std::set<char16_t>& required_options,
                                      const std::set<char16_t>& defaults_options,
                                      Inherit inherit, EraOp era_op,
-                                     HourCycleOp hour_cycle_op,
                                      bool defaults_is_zone_date_time = false) {
   icu::UnicodeString format_options;
   // 11. If inherit is all, then
@@ -1320,15 +1331,9 @@ icu::UnicodeString GetDateTimeFormat(const icu::UnicodeString& options,
       }
     }
     // c. If required is time or any, then
-    if (hour_cycle_op == HourCycleOp::kCopyHourCycle) {
-      //    i. Set formatOptions.[[hourCycle]] to options.[[hourCycle]].
-      for (int32_t i = 0; i < options.length(); i++) {
-        char16_t ch = options.charAt(i);
-        if (ch == 'h' || ch == 'H' || ch == 'k' || ch == 'K') {
-          format_options.append(ch);
-        }
-      }
-    }
+    //    i. Set formatOptions.[[hourCycle]] to options.[[hourCycle]].
+    // (Not needed here: explicit hour options are copied in step 16 below,
+    // and defaults_options already carries the resolved hour cycle eagerly.)
   }
   // 13. Let anyPresent be false.
   // 14. For each property name prop of « "weekday", "year", "month", "day",
@@ -1464,6 +1469,24 @@ const icu::UnicodeString OrigionalOptions(
   }
   return result;
 }
+
+char16_t HourCycleToSkeletonChar(JSDateTimeFormat::HourCycle hc) {
+  switch (hc) {
+    case JSDateTimeFormat::HourCycle::kUndefined:
+      return 'j';
+    case JSDateTimeFormat::HourCycle::kH11:
+      return 'K';
+    case JSDateTimeFormat::HourCycle::kH12:
+      return 'h';
+    case JSDateTimeFormat::HourCycle::kH23:
+      return 'H';
+    case JSDateTimeFormat::HourCycle::kH24:
+      return 'k';
+    default:
+      UNREACHABLE();
+  }
+}
+
 // This function implement the logic in both
 // AdjustDateTimeStyleFormat
 // https://tc39.es/proposal-temporal/#sec-adjustdatetimestyleformat
@@ -1476,7 +1499,8 @@ icu::UnicodeString GetSkeletonForPatternKind(
     int32_t explicit_components_in_options, PatternKind kind,
     JSDateTimeFormat::DateTimeStyle date_style,
     JSDateTimeFormat::DateTimeStyle time_style,
-    bool has_to_locale_string_time_zone) {
+    bool has_to_locale_string_time_zone,
+    JSDateTimeFormat::HourCycle hour_cycle) {
   // [[weekday]] skeleton could be one or more 'E' or 'c'.
   // [[era]] skeleton could be one or more 'G'.
   // [[year]] skeleton could be one or more 'y'.
@@ -1577,8 +1601,9 @@ icu::UnicodeString GetSkeletonForPatternKind(
     //     a. Assert: defaults is zoned-date-time or all.
     //     b. Let defaultOptions be « "year", "month", "day", "hour", "minute",
     //     "second" ».
-    static const std::initializer_list<char16_t> kDefaultsAll{'y', 'M', 'd',
-                                                              'j', 'm', 's'};
+    const char16_t default_hour = HourCycleToSkeletonChar(hour_cycle);
+    const std::initializer_list<char16_t> defaults_all{'y',          'M', 'd',
+                                                       default_hour, 'm', 's'};
     switch (kind) {
       case PatternKind::kPlainDate: {
         // 1. If required is date, then
@@ -1596,8 +1621,7 @@ icu::UnicodeString GetSkeletonForPatternKind(
         // relevant).
         return GetDateTimeFormat(options, explicit_components_in_options,
                                  kRequiredDate, kDefaultsDate,
-                                 Inherit::kRelevant, EraOp::kCopyEra,
-                                 HourCycleOp::kIgnoreHourCycle);
+                                 Inherit::kRelevant, EraOp::kCopyEra);
       }
       case PatternKind::kPlainYearMonth: {
         // 3. Else if required is year-month, then
@@ -1613,8 +1637,7 @@ icu::UnicodeString GetSkeletonForPatternKind(
         // year-month, relevant).
         return GetDateTimeFormat(options, explicit_components_in_options,
                                  kRequiredYearMonth, kDefaultsYearMonth,
-                                 Inherit::kRelevant, EraOp::kCopyEra,
-                                 HourCycleOp::kIgnoreHourCycle);
+                                 Inherit::kRelevant, EraOp::kCopyEra);
       }
       case PatternKind::kPlainMonthDay: {
         // 4. Else if required is month-day, then
@@ -1630,8 +1653,7 @@ icu::UnicodeString GetSkeletonForPatternKind(
         // month-day, relevant).
         return GetDateTimeFormat(options, explicit_components_in_options,
                                  kRequiredMonthDay, kDefaultsMonthDay,
-                                 Inherit::kRelevant, EraOp::kIgnoreEra,
-                                 HourCycleOp::kIgnoreHourCycle);
+                                 Inherit::kRelevant, EraOp::kIgnoreEra);
       }
       case PatternKind::kPlainTime: {
         // 2. Else if required is time, then
@@ -1641,23 +1663,22 @@ icu::UnicodeString GetSkeletonForPatternKind(
             'h', 'H', 'k', 'K', 'j', 'm', 's', 'B', 'b', 'a', 'S'};
         // 7. Else if defaults is time, then
         //    a. Let defaultOptions be « "hour", "minute", "second" ».
-        static const std::initializer_list<char16_t> kDefaultsTime{'j', 'm',
-                                                                   's'};
+        const std::initializer_list<char16_t> defaults_time{default_hour, 'm',
+                                                            's'};
         // m. Set dateTimeFormat.[[TemporalPlainTimeFormat]] to
         // GetDateTimeFormat(formats, formatMatcher, formatOptions, time, time,
         // relevant).
         return GetDateTimeFormat(options, explicit_components_in_options,
-                                 kRequiredTime, kDefaultsTime,
-                                 Inherit::kRelevant, EraOp::kIgnoreEra,
-                                 HourCycleOp::kCopyHourCycle);
+                                 kRequiredTime, defaults_time,
+                                 Inherit::kRelevant, EraOp::kIgnoreEra);
       }
       case PatternKind::kPlainDateTime:
         // n. Set dateTimeFormat.[[TemporalPlainDateTimeFormat]] to
         // GetDateTimeFormat(formats, formatMatcher, formatOptions, any, all,
         // relevant).
         return GetDateTimeFormat(options, explicit_components_in_options,
-                                 kRequiredAny, kDefaultsAll, Inherit::kRelevant,
-                                 EraOp::kCopyEra, HourCycleOp::kCopyHourCycle);
+                                 kRequiredAny, defaults_all, Inherit::kRelevant,
+                                 EraOp::kCopyEra);
 
       case PatternKind::kInstant:
         //  o. If toLocaleStringTimeZone is present, then
@@ -1666,17 +1687,15 @@ icu::UnicodeString GetSkeletonForPatternKind(
           // GetDateTimeFormat(formats, formatMatcher, formatOptions, any,
           // zoned-date-time, all).
           return GetDateTimeFormat(options, explicit_components_in_options,
-                                   kRequiredAny, kDefaultsAll, Inherit::kAll,
-                                   EraOp::kCopyEra, HourCycleOp::kCopyHourCycle,
-                                   true);
+                                   kRequiredAny, defaults_all, Inherit::kAll,
+                                   EraOp::kCopyEra, true);
         } else {
           // i. Set dateTimeFormat.[[TemporalInstantFormat]] to
           // GetDateTimeFormat(formats, formatMatcher, formatOptions, any, all,
           // all).
           return GetDateTimeFormat(options, explicit_components_in_options,
-                                   kRequiredAny, kDefaultsAll, Inherit::kAll,
-                                   EraOp::kCopyEra,
-                                   HourCycleOp::kCopyHourCycle);
+                                   kRequiredAny, defaults_all, Inherit::kAll,
+                                   EraOp::kCopyEra);
         }
 
       default:
@@ -1697,17 +1716,21 @@ icu::UnicodeString SkeletonFromDateFormat(
   return skeleton;
 }
 
+icu::UnicodeString ReplaceHourCycleInPattern(icu::UnicodeString pattern,
+                                             JSDateTimeFormat::HourCycle hc);
+
 std::unique_ptr<icu::SimpleDateFormat> GetSimpleDateTimeForTemporal(
     const icu::SimpleDateFormat& date_format,
     int32_t explicit_components_in_options, PatternKind kind,
     JSDateTimeFormat::DateTimeStyle date_style,
     JSDateTimeFormat::DateTimeStyle time_style,
-    bool has_to_locale_string_time_zone) {
+    bool has_to_locale_string_time_zone,
+    JSDateTimeFormat::HourCycle hour_cycle) {
   DCHECK_NE(kind, PatternKind::kDate);
   icu::UnicodeString original_skeleton = SkeletonFromDateFormat(date_format);
   icu::UnicodeString skeleton = GetSkeletonForPatternKind(
       original_skeleton, explicit_components_in_options, kind, date_style,
-      time_style, has_to_locale_string_time_zone);
+      time_style, has_to_locale_string_time_zone, hour_cycle);
   if (skeleton.length() == 0) {
     return nullptr;
   }
@@ -1722,6 +1745,9 @@ std::unique_ptr<icu::SimpleDateFormat> GetSimpleDateTimeForTemporal(
               skeleton, date_format.getSmpFmtLocale(), status)));
   DCHECK(result);
   DCHECK(U_SUCCESS(status));
+  icu::UnicodeString pattern;
+  result->applyPattern(
+      ReplaceHourCycleInPattern(result->toPattern(pattern), hour_cycle));
   result->setTimeZone(date_format.getTimeZone());
   return result;
 }
@@ -1741,9 +1767,9 @@ std::optional<icu::UnicodeString> CallICUFormat(
     int32_t explicit_components_in_options, PatternKind kind,
     JSDateTimeFormat::DateTimeStyle date_style,
     JSDateTimeFormat::DateTimeStyle time_style,
-    bool has_to_locale_string_time_zone, bool is_plain,
-    double time_in_milliseconds, icu::FieldPositionIterator* fp_iter,
-    UErrorCode& status) {
+    bool has_to_locale_string_time_zone, JSDateTimeFormat::HourCycle hour_cycle,
+    bool is_plain, double time_in_milliseconds,
+    icu::FieldPositionIterator* fp_iter, UErrorCode& status) {
   if (U_FAILURE(status)) {
     return std::nullopt;
   }
@@ -1760,7 +1786,7 @@ std::optional<icu::UnicodeString> CallICUFormat(
   // For other Temporal objects, lazy generate a SimpleDateFormat for the kind.
   std::unique_ptr<icu::SimpleDateFormat> pattern(GetSimpleDateTimeForTemporal(
       date_format, explicit_components_in_options, kind, date_style, time_style,
-      has_to_locale_string_time_zone));
+      has_to_locale_string_time_zone, hour_cycle));
   if (pattern == nullptr) {
     return std::nullopt;
   }
@@ -1814,8 +1840,8 @@ MaybeDirectHandle<String> FormatMillisecondsByKindToString(
   std::optional<icu::UnicodeString> result = CallICUFormat(
       *icu_date_format, date_time_format->explicit_components_in_options(),
       kind, date_time_format->date_style(), date_time_format->time_style(),
-      date_time_format->has_to_locale_string_time_zone(), is_plain, x, nullptr,
-      status);
+      date_time_format->has_to_locale_string_time_zone(),
+      date_time_format->hour_cycle(), is_plain, x, nullptr, status);
   if (U_FAILURE(status) || !result.has_value()) {
     THROW_NEW_ERROR(
         isolate,
@@ -2057,7 +2083,7 @@ MaybeDirectHandle<JSDateTimeFormat> JSDateTimeFormat::UnwrapDateTimeFormat(
 }
 
 // Convert the input in the form of
-// [+-\u2212]hh:?mm  to the ID acceptable for SimpleTimeZone
+// [+-]hh:?mm  to the ID acceptable for SimpleTimeZone
 // GMT[+-]hh or GMT[+-]hh:mm or empty
 std::optional<std::string> GetOffsetTimeZone(Isolate* isolate,
                                              DirectHandle<String> time_zone) {
@@ -2069,19 +2095,13 @@ std::optional<std::string> GetOffsetTimeZone(Isolate* isolate,
     // Error
     return std::nullopt;
   }
-  std::string tz("GMT");
-  switch (flat.Get(0)) {
-    case 0x2212:
-    case '-':
-      tz += '-';
-      break;
-    case '+':
-      tz += '+';
-      break;
-    default:
-      // Error
-      return std::nullopt;
+  uint16_t sign = flat.Get(0);
+  if (sign != '+' && sign != '-') {
+    // Error
+    return std::nullopt;
   }
+  std::string tz("GMT");
+  tz += sign;
   // 00 - 23
   uint16_t h0 = flat.Get(1);
   uint16_t h1 = flat.Get(2);
@@ -2133,6 +2153,15 @@ std::unique_ptr<icu::TimeZone> JSDateTimeFormat::CreateTimeZone(
     return tz;
   }
   std::string time_zone = time_zone_string->ToStdString();
+#ifdef V8_TEMPORAL_SUPPORT
+  std::optional<temporal_rs::TemporalError> error =
+      temporal_rs::TimeZone::try_from_identifier_str_with_provider(
+          time_zone, ZoneInfo64Provider::Singleton().Provider())
+          .err();
+  if (error.has_value() && error->kind == temporal_rs::ErrorKind::Range) {
+    return std::unique_ptr<icu::TimeZone>();
+  }
+#endif  // V8_TEMPORAL_SUPPORT
   std::string canonicalized = CanonicalizeTimeZoneID(time_zone);
   if (canonicalized.empty()) return std::unique_ptr<icu::TimeZone>();
   std::unique_ptr<icu::TimeZone> tz(
@@ -2212,23 +2241,10 @@ icu::Calendar* CreateCalendar(Isolate* isolate, const icu::Locale& icu_locale,
 
 icu::UnicodeString ReplaceHourCycleInPattern(icu::UnicodeString pattern,
                                              JSDateTimeFormat::HourCycle hc) {
-  char16_t replacement;
-  switch (hc) {
-    case JSDateTimeFormat::HourCycle::kUndefined:
-      return pattern;
-    case JSDateTimeFormat::HourCycle::kH11:
-      replacement = 'K';
-      break;
-    case JSDateTimeFormat::HourCycle::kH12:
-      replacement = 'h';
-      break;
-    case JSDateTimeFormat::HourCycle::kH23:
-      replacement = 'H';
-      break;
-    case JSDateTimeFormat::HourCycle::kH24:
-      replacement = 'k';
-      break;
+  if (hc == JSDateTimeFormat::HourCycle::kUndefined) {
+    return pattern;
   }
+  char16_t replacement = HourCycleToSkeletonChar(hc);
   bool replace = true;
   icu::UnicodeString result;
   char16_t last = u'\0';
@@ -2367,7 +2383,8 @@ std::unique_ptr<icu::DateIntervalFormat> LazyCreateDateIntervalFormat(
   icu::UnicodeString skeleton = GetSkeletonForPatternKind(
       SkeletonFromDateFormat(*icu_simple_date_format),
       date_time_format->explicit_components_in_options(), kind, date_style,
-      time_style, has_to_locale_string_time_zone);
+      time_style, has_to_locale_string_time_zone,
+      date_time_format->hour_cycle());
 
   std::unique_ptr<icu::DateIntervalFormat> date_interval_format(
       icu::DateIntervalFormat::createInstance(skeleton, loc, status));
@@ -2432,23 +2449,10 @@ icu::DateFormat::EStyle DateTimeStyleToEStyle(
 icu::UnicodeString ReplaceSkeleton(const icu::UnicodeString input,
                                    JSDateTimeFormat::HourCycle hc) {
   icu::UnicodeString result;
-  char16_t to;
-  switch (hc) {
-    case JSDateTimeFormat::HourCycle::kH11:
-      to = 'K';
-      break;
-    case JSDateTimeFormat::HourCycle::kH12:
-      to = 'h';
-      break;
-    case JSDateTimeFormat::HourCycle::kH23:
-      to = 'H';
-      break;
-    case JSDateTimeFormat::HourCycle::kH24:
-      to = 'k';
-      break;
-    case JSDateTimeFormat::HourCycle::kUndefined:
-      UNREACHABLE();
+  if (hc == JSDateTimeFormat::HourCycle::kUndefined) {
+    UNREACHABLE();
   }
+  char16_t to = HourCycleToSkeletonChar(hc);
   for (int32_t i = 0; i < input.length(); i++) {
     switch (input[i]) {
       // We need to skip 'a', 'b', 'B' here due to
@@ -2648,7 +2652,6 @@ MaybeDirectHandle<JSDateTimeFormat> JSDateTimeFormat::CreateDateTimeFormat(
   std::string calendar_stdstr;
   if (maybe_calendar.FromJust()) {
     calendar_stdstr = calendar_str->ToStdString();
-    icu::Locale default_locale;
     if (!Intl::IsWellFormedCalendar(calendar_stdstr)) {
       THROW_NEW_ERROR(isolate,
                       NewRangeError(MessageTemplate::kInvalid,
@@ -2692,7 +2695,7 @@ MaybeDirectHandle<JSDateTimeFormat> JSDateTimeFormat::CreateDateTimeFormat(
   //     localeData).
   //
   Intl::ResolvedLocale r;
-  if (!Intl::ResolveLocale(isolate, JSDateTimeFormat::GetAvailableLocales(),
+  if (!Intl::ResolveLocale(isolate, JSDateTimeFormat::GetAvailableLocales,
                            requested_locales, locale_matcher,
                            {"nu", "ca", "hc"})
            .To(&r)) {
@@ -2730,6 +2733,16 @@ MaybeDirectHandle<JSDateTimeFormat> JSDateTimeFormat::CreateDateTimeFormat(
       Intl::IsValidCalendar(icu_locale, calendar_stdstr)) {
     icu_locale.setUnicodeKeywordValue("ca", calendar_stdstr, status);
     DCHECK(U_SUCCESS(status));
+  }
+  if (maybe_calendar.FromJust() ||
+      r.extensions.find("ca") != r.extensions.end()) {
+    UErrorCode ca_status = U_ZERO_ERROR;
+    std::string ca =
+        icu_locale.getUnicodeKeywordValue<std::string>("ca", ca_status);
+    if (U_SUCCESS(ca_status) && ca == "islamic") {
+      icu_locale.setUnicodeKeywordValue("ca", "islamic-tbla", status);
+      DCHECK(U_SUCCESS(status));
+    }
   }
 
   if (maybe_numberingSystem.FromJust() &&
@@ -3036,7 +3049,9 @@ MaybeDirectHandle<JSDateTimeFormat> JSDateTimeFormat::CreateDateTimeFormat(
       }
     }
     // e. If dateTimeFormat.[[Hour]] is not undefined, then
-    if (has_hour_option) {
+    if (has_hour_option ||
+        (needDefaults && ((DefaultsOption::kTime == defaults) ||
+                          (DefaultsOption::kAll == defaults)))) {
       // v. Set dateTimeFormat.[[HourCycle]] to hc.
       dateTimeFormatHourCycle = hc;
     } else {
@@ -3118,7 +3133,7 @@ MaybeDirectHandle<JSDateTimeFormat> JSDateTimeFormat::CreateDateTimeFormat(
   if (time_style != DateTimeStyle::kUndefined) {
     date_time_format->set_time_style(time_style);
   }
-  date_time_format->set_hour_cycle(dateTimeFormatHourCycle);
+  date_time_format->set_hour_cycle(hc);
   date_time_format->set_has_to_locale_string_time_zone(
       !toLocaleStringTimeZone.IsEmpty());
   date_time_format->set_explicit_components_in_options(
@@ -3208,8 +3223,8 @@ MaybeDirectHandle<JSArray> FormatMillisecondsByKindToArray(
   auto formatted = CallICUFormat(
       *icu_date_format, date_time_format->explicit_components_in_options(),
       kind, date_time_format->date_style(), date_time_format->time_style(),
-      date_time_format->has_to_locale_string_time_zone(), is_plain, x, &fp_iter,
-      status);
+      date_time_format->has_to_locale_string_time_zone(),
+      date_time_format->hour_cycle(), is_plain, x, &fp_iter, status);
   if (U_FAILURE(status)) {
     THROW_NEW_ERROR(isolate, NewTypeError(MessageTemplate::kIcuError));
   }

@@ -118,6 +118,10 @@ RegExpMacroAssemblerPPC::RegExpMacroAssemblerPPC(Isolate* isolate, Zone* zone,
       internal_failure_label_() {
   DCHECK_EQ(0, registers_to_save % 2);
 
+  // Exclude callee-saved registers used by RegExp.
+  // TODO(johnyan): Revisit once PPC temp register cleanup removes callee-saved
+  // registers from DefaultTmpList().
+  masm_->GetScratchRegisterList()->clear(kRegExpCalleeSaved);
 
   __ b(&entry_label_);  // We'll write the entry code later.
   // If the code gets too big or corrupted, an internal exception will be
@@ -143,13 +147,8 @@ RegExpMacroAssemblerPPC::~RegExpMacroAssemblerPPC() {
 
 void RegExpMacroAssemblerPPC::AdvanceCurrentPosition(int by) {
   if (by != 0) {
-    if (is_int16(by * char_size())) {
-      __ addi(current_input_offset(), current_input_offset(),
+    __ AddS64(current_input_offset(), current_input_offset(),
               Operand(by * char_size()));
-    } else {
-      __ mov(r0, Operand(by * char_size()));
-      __ add(current_input_offset(), r0, current_input_offset());
-    }
   }
 }
 
@@ -158,8 +157,7 @@ void RegExpMacroAssemblerPPC::AdvanceRegister(int reg, int by) {
   DCHECK_GT(num_registers_, reg);
   if (by != 0) {
     __ LoadU64(r3, register_location(reg));
-    __ mov(r0, Operand(by));
-    __ add(r3, r3, r0);
+    __ AddS64(r3, r3, Operand(by));
     __ StoreU64(r3, register_location(reg));
   }
 }
@@ -171,8 +169,7 @@ void RegExpMacroAssemblerPPC::Backtrack() {
     __ LoadU64(r3, MemOperand(frame_pointer(), kBacktrackCountOffset));
     __ addi(r3, r3, Operand(1));
     __ StoreU64(r3, MemOperand(frame_pointer(), kBacktrackCountOffset));
-    __ mov(r0, Operand(backtrack_limit()));
-    __ CmpS64(r3, r0);
+    __ CmpS64(r3, Operand(backtrack_limit()));
     __ bne(&next);
 
     // Backtrack limit exceeded.
@@ -259,7 +256,9 @@ void RegExpMacroAssemblerPPC::CheckNotBackReferenceIgnoreCase(
     __ CmpS64(current_input_offset(), r6);
     BranchOrBacktrack(le, on_no_match);
   } else {
-    __ add(r0, r4, current_input_offset(), LeaveOE, SetRC);
+    UseScratchRegisterScope temps(masm_.get());
+    Register scratch = temps.Acquire();
+    __ add(scratch, r4, current_input_offset(), LeaveOE, SetRC);
     BranchOrBacktrack(gt, on_no_match, cr0);
   }
 
@@ -306,7 +305,7 @@ void RegExpMacroAssemblerPPC::CheckNotBackReferenceIgnoreCase(
     __ beq(&fail);
 
     __ bind(&loop_check);
-    __ CmpS64(r3, r4);
+    __ CmpU64(r3, r4);
     __ blt(&loop);
     __ b(&success);
 
@@ -399,7 +398,9 @@ void RegExpMacroAssemblerPPC::CheckNotBackReference(int start_reg,
     __ CmpS64(current_input_offset(), r6);
     BranchOrBacktrack(le, on_no_match);
   } else {
-    __ add(r0, r4, current_input_offset(), LeaveOE, SetRC);
+    UseScratchRegisterScope temps(masm_.get());
+    Register scratch = temps.Acquire();
+    __ add(scratch, r4, current_input_offset(), LeaveOE, SetRC);
     BranchOrBacktrack(gt, on_no_match, cr0);
   }
 
@@ -428,7 +429,7 @@ void RegExpMacroAssemblerPPC::CheckNotBackReference(int start_reg,
   }
   __ CmpS64(r6, r25);
   BranchOrBacktrack(ne, on_no_match);
-  __ CmpS64(r3, r4);
+  __ CmpU64(r3, r4);
   __ blt(&loop);
 
   // Move current character position to position after match.
@@ -452,11 +453,10 @@ void RegExpMacroAssemblerPPC::CheckNotCharacter(unsigned c,
 
 void RegExpMacroAssemblerPPC::CheckCharacterAfterAnd(uint32_t c, uint32_t mask,
                                                      Label* on_equal) {
-  __ mov(r0, Operand(mask));
   if (c == 0) {
-    __ and_(r3, current_character(), r0, SetRC);
+    __ AndU64(r3, current_character(), Operand(mask), SetRC);
   } else {
-    __ and_(r3, current_character(), r0);
+    __ AndU64(r3, current_character(), Operand(mask), LeaveRC);
     __ CmpU64(r3, Operand(c), cr0);
   }
   BranchOrBacktrack(eq, on_equal, cr0);
@@ -479,8 +479,7 @@ void RegExpMacroAssemblerPPC::CheckNotCharacterAfterMinusAnd(
     base::uc16 c, base::uc16 minus, base::uc16 mask, Label* on_not_equal) {
   DCHECK_GT(String::kMaxUtf16CodeUnit, minus);
   __ subi(r3, current_character(), Operand(minus));
-  __ mov(r0, Operand(mask));
-  __ and_(r3, r3, r0);
+  __ AndU64(r3, r3, Operand(mask), SetRC);
   __ CmpU64(r3, Operand(c));
   BranchOrBacktrack(ne, on_not_equal);
 }
@@ -488,8 +487,7 @@ void RegExpMacroAssemblerPPC::CheckNotCharacterAfterMinusAnd(
 void RegExpMacroAssemblerPPC::CheckCharacterInRange(base::uc16 from,
                                                     base::uc16 to,
                                                     Label* on_in_range) {
-  __ mov(r0, Operand(from));
-  __ sub(r3, current_character(), r0);
+  __ SubS64(r3, current_character(), Operand(from));
   __ CmpU64(r3, Operand(to - from));
   BranchOrBacktrack(le, on_in_range);  // Unsigned lower-or-same condition.
 }
@@ -497,8 +495,7 @@ void RegExpMacroAssemblerPPC::CheckCharacterInRange(base::uc16 from,
 void RegExpMacroAssemblerPPC::CheckCharacterNotInRange(base::uc16 from,
                                                        base::uc16 to,
                                                        Label* on_not_in_range) {
-  __ mov(r0, Operand(from));
-  __ sub(r3, current_character(), r0);
+  __ SubS64(r3, current_character(), Operand(from));
   __ CmpU64(r3, Operand(to - from));
   BranchOrBacktrack(gt, on_not_in_range);  // Unsigned higher condition.
 }
@@ -747,8 +744,12 @@ DirectHandle<HeapObject> RegExpMacroAssemblerPPC::GetCode(
 
     RegList argument_registers = {r3, r4, r5, r6, r7, r8, r9, r10};
     // Also push the frame marker.
-    __ mov(r0, Operand(StackFrame::TypeToMarker(StackFrame::IRREGEXP)));
-    __ push(r0);
+    {
+      UseScratchRegisterScope temps(masm_.get());
+      Register scratch = temps.Acquire();
+      __ mov(scratch, Operand(StackFrame::TypeToMarker(StackFrame::IRREGEXP)));
+      __ push(scratch);
+    }
     __ MultiPush(argument_registers);
 
     static_assert(kSuccessfulCapturesOffset ==
@@ -835,8 +836,10 @@ DirectHandle<HeapObject> RegExpMacroAssemblerPPC::GetCode(
     __ LoadU64(r4, MemOperand(frame_pointer(), kStartIndexOffset));
     __ subi(r3, current_input_offset(), Operand(char_size()));
     if (mode() == UC16) {
-      __ ShiftLeftU64(r0, r4, Operand(1));
-      __ sub(r3, r3, r0);
+      UseScratchRegisterScope temps(masm_.get());
+      Register scratch = temps.Acquire();
+      __ ShiftLeftU64(scratch, r4, Operand(1));
+      __ sub(r3, r3, scratch);
     } else {
       __ sub(r3, r3, r4);
     }
@@ -1181,8 +1184,7 @@ void RegExpMacroAssemblerPPC::WriteCurrentPositionToRegister(int reg,
   if (cp_offset == 0) {
     __ StoreU64(current_input_offset(), register_location(reg));
   } else {
-    __ mov(r0, Operand(cp_offset * char_size()));
-    __ add(r3, current_input_offset(), r0);
+    __ AddS64(r3, current_input_offset(), Operand(cp_offset * char_size()));
     __ StoreU64(r3, register_location(reg));
   }
 }
@@ -1348,12 +1350,13 @@ void RegExpMacroAssemblerPPC::SafeCall(Label* to, Condition cond,
 }
 
 void RegExpMacroAssemblerPPC::SafeReturn() {
-  __ pop(r0);
   UseScratchRegisterScope temps(masm_.get());
   Register scratch = temps.Acquire();
+  Register scratch2 = temps.Acquire();
+  __ pop(scratch2);
   __ mov(scratch, Operand(masm_->CodeObject()));
-  __ add(r0, r0, scratch);
-  __ mtlr(r0);
+  __ add(scratch2, scratch2, scratch);
+  __ mtlr(scratch2);
   __ blr();
 }
 

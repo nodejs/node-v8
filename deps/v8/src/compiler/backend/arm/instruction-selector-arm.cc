@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -320,8 +321,8 @@ void VisitBinop(InstructionSelector* selector, OpIndex node,
 
   DCHECK_NE(0u, input_count);
   DCHECK_EQ(1u, output_count);
-  DCHECK_GE(arraysize(inputs), input_count);
-  DCHECK_GE(arraysize(outputs), output_count);
+  DCHECK_GE(std::size(inputs), input_count);
+  DCHECK_GE(std::size(outputs), output_count);
   DCHECK_NE(kMode_None, AddressingModeField::decode(opcode));
 
   selector->EmitWithContinuation(opcode, output_count, outputs, input_count,
@@ -515,7 +516,7 @@ void VisitPairAtomicBinOp(InstructionSelector* selector, OpIndex node,
   } else {
     temps[temp_count++] = g.TempRegister(r3);
   }
-  selector->Emit(code, output_count, outputs, arraysize(inputs), inputs,
+  selector->Emit(code, output_count, outputs, std::size(inputs), inputs,
                  temp_count, temps);
 }
 
@@ -1026,7 +1027,7 @@ void InstructionSelector::VisitUnalignedStore(OpIndex node) {
         // First, move the 64-bit FP value into two temporary integer registers.
         InstructionOperand fp[] = {g.TempRegister(), g.TempRegister()};
         inputs[input_count++] = g.UseRegister(value);
-        Emit(kArmVmovU32U32F64, arraysize(fp), fp, input_count, inputs);
+        Emit(kArmVmovU32U32F64, std::size(fp), fp, input_count, inputs);
 
         // Store the least-significant half.
         inputs[0] = fp[0];  // Low 32-bits of FP value.
@@ -1241,7 +1242,7 @@ void InstructionSelector::VisitStackPointerGreaterThan(
                                         : OperandGenerator::kRegister;
 
   InstructionOperand inputs[] = {g.UseRegisterWithMode(value, register_mode)};
-  static constexpr int input_count = arraysize(inputs);
+  static constexpr int input_count = std::size(inputs);
 
   EmitWithContinuation(opcode, output_count, outputs, input_count, inputs,
                        temp_count, temps, cont);
@@ -1265,8 +1266,8 @@ void VisitShift(InstructionSelector* selector, OpIndex node,
 
   DCHECK_NE(0u, input_count);
   DCHECK_NE(0u, output_count);
-  DCHECK_GE(arraysize(inputs), input_count);
-  DCHECK_GE(arraysize(outputs), output_count);
+  DCHECK_GE(std::size(inputs), input_count);
+  DCHECK_GE(std::size(outputs), output_count);
   DCHECK_NE(kMode_None, AddressingModeField::decode(opcode));
 
   selector->EmitWithContinuation(opcode, output_count, outputs, input_count,
@@ -1680,7 +1681,7 @@ void InstructionSelector::VisitUint32MulHigh(OpIndex node) {
   ArmOperandGenerator g(this);
   InstructionOperand outputs[] = {g.TempRegister(), g.DefineAsRegister(node)};
   InstructionOperand inputs[] = {g.UseRegister(left), g.UseRegister(right)};
-  Emit(kArmUmull, arraysize(outputs), outputs, arraysize(inputs), inputs);
+  Emit(kArmUmull, std::size(outputs), outputs, std::size(inputs), inputs);
 }
 
 void InstructionSelector::VisitInt32Div(OpIndex node) {
@@ -1814,7 +1815,10 @@ void InstructionSelector::VisitFloat64Add(OpIndex node) {
   ArmOperandGenerator g(this);
   const FloatBinopOp& add = this->Get(node).template Cast<FloatBinopOp>();
   const Operation& lhs = this->Get(add.left());
-  if (lhs.Is<Opmask::kFloat64Mul>() && CanCover(node, add.left())) {
+  // VMLA.f64 has the multiplication on the RHS, so we cannot use it if we need
+  // deterministic NaN patterns.
+  if (!ensure_deterministic_nan_ && lhs.Is<Opmask::kFloat64Mul>() &&
+      CanCover(node, add.left())) {
     const FloatBinopOp& mul = lhs.Cast<FloatBinopOp>();
     Emit(kArmVmlaF64, g.DefineSameAsFirst(node), g.UseRegister(add.right()),
          g.UseRegister(mul.left()), g.UseRegister(mul.right()));
@@ -1834,7 +1838,11 @@ void InstructionSelector::VisitFloat32Sub(OpIndex node) {
   ArmOperandGenerator g(this);
   const FloatBinopOp& sub = this->Get(node).template Cast<FloatBinopOp>();
   const Operation& rhs = this->Get(sub.right());
-  if (rhs.Is<Opmask::kFloat32Mul>() && CanCover(node, sub.right())) {
+  // VMLS.f32 computes FPAdd(d, FPNeg(FPMul(n, m))), which flips the sign bit of
+  // a NaN product unlike separate VMUL + VSUB. Disable it if we need
+  // deterministic NaN patterns.
+  if (!ensure_deterministic_nan_ && rhs.Is<Opmask::kFloat32Mul>() &&
+      CanCover(node, sub.right())) {
     const FloatBinopOp& mul = rhs.Cast<FloatBinopOp>();
     Emit(kArmVmlsF32, g.DefineSameAsFirst(node), g.UseRegister(sub.left()),
          g.UseRegister(mul.left()), g.UseRegister(mul.right()));
@@ -1847,7 +1855,11 @@ void InstructionSelector::VisitFloat64Sub(OpIndex node) {
   ArmOperandGenerator g(this);
   const FloatBinopOp& sub = this->Get(node).template Cast<FloatBinopOp>();
   const Operation& rhs = this->Get(sub.right());
-  if (rhs.Is<Opmask::kFloat64Mul>() && CanCover(node, sub.right())) {
+  // VMLS.f64 computes FPAdd(d, FPNeg(FPMul(n, m))), which flips the sign bit of
+  // a NaN product unlike separate VMUL + VSUB. Disable it if we need
+  // deterministic NaN patterns.
+  if (!ensure_deterministic_nan_ && rhs.Is<Opmask::kFloat64Mul>() &&
+      CanCover(node, sub.right())) {
     const FloatBinopOp& mul = rhs.Cast<FloatBinopOp>();
     Emit(kArmVmlsF64, g.DefineSameAsFirst(node), g.UseRegister(sub.left()),
          g.UseRegister(mul.left()), g.UseRegister(mul.right()));
@@ -2133,8 +2145,8 @@ void VisitWordCompare(InstructionSelector* selector, OpIndex node,
   }
 
   DCHECK_NE(0u, input_count);
-  DCHECK_GE(arraysize(inputs), input_count);
-  DCHECK_GE(arraysize(outputs), output_count);
+  DCHECK_GE(std::size(inputs), input_count);
+  DCHECK_GE(std::size(outputs), output_count);
 
   selector->EmitWithContinuation(opcode, output_count, outputs, input_count,
                                  inputs, cont);
@@ -2511,7 +2523,7 @@ void InstructionSelector::VisitWord32AtomicExchange(OpIndex node) {
   outputs[0] = g.DefineAsRegister(node);
   InstructionOperand temps[] = {g.TempRegister(), g.TempRegister()};
   InstructionCode code = opcode | AddressingModeField::encode(addressing_mode);
-  Emit(code, 1, outputs, input_count, inputs, arraysize(temps), temps);
+  Emit(code, 1, outputs, input_count, inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitTaggedAtomicExchange(OpIndex node) {
@@ -2528,7 +2540,7 @@ void InstructionSelector::VisitTaggedAtomicExchange(OpIndex node) {
   outputs[0] = g.DefineAsRegister(node);
   InstructionOperand temps[] = {g.TempRegister(), g.TempRegister()};
   InstructionCode code = opcode | AddressingModeField::encode(addressing_mode);
-  Emit(code, 1, outputs, input_count, inputs, arraysize(temps), temps);
+  Emit(code, 1, outputs, input_count, inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitWord32AtomicCompareExchange(OpIndex node) {
@@ -2566,7 +2578,7 @@ void InstructionSelector::VisitWord32AtomicCompareExchange(OpIndex node) {
   InstructionOperand temps[] = {g.TempRegister(), g.TempRegister(),
                                 g.TempRegister()};
   InstructionCode code = opcode | AddressingModeField::encode(addressing_mode);
-  Emit(code, 1, outputs, input_count, inputs, arraysize(temps), temps);
+  Emit(code, 1, outputs, input_count, inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitTaggedAtomicCompareExchange(OpIndex node) {
@@ -2588,8 +2600,8 @@ void InstructionSelector::VisitTaggedAtomicCompareExchange(OpIndex node) {
                                 g.TempRegister()};
   InstructionCode code = kAtomicCompareExchangeWithWriteBarrier |
                          AddressingModeField::encode(kMode_Offset_RR);
-  Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-       arraysize(temps), temps);
+  Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+       std::size(temps), temps);
 }
 
 void InstructionSelector::VisitWord32AtomicBinaryOperation(
@@ -2624,7 +2636,7 @@ void InstructionSelector::VisitWord32AtomicBinaryOperation(
   InstructionOperand temps[] = {g.TempRegister(), g.TempRegister(),
                                 g.TempRegister()};
   InstructionCode code = opcode | AddressingModeField::encode(addressing_mode);
-  Emit(code, 1, outputs, input_count, inputs, arraysize(temps), temps);
+  Emit(code, 1, outputs, input_count, inputs, std::size(temps), temps);
 }
 
 #define VISIT_ATOMIC_BINOP(op)                                           \
@@ -2685,7 +2697,7 @@ void InstructionSelector::VisitWord32AtomicPairStore(OpIndex node) {
                                 g.TempRegister(r1)};
   InstructionCode code =
       kArmWord32AtomicPairStore | AddressingModeField::encode(addressing_mode);
-  Emit(code, 0, nullptr, arraysize(inputs), inputs, arraysize(temps), temps);
+  Emit(code, 0, nullptr, std::size(inputs), inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitWord32AtomicPairAdd(OpIndex node) {
@@ -2736,7 +2748,7 @@ void InstructionSelector::VisitWord32AtomicPairExchange(OpIndex node) {
   } else {
     temps[temp_count++] = g.TempRegister(r7);
   }
-  Emit(code, output_count, outputs, arraysize(inputs), inputs, temp_count,
+  Emit(code, output_count, outputs, std::size(inputs), inputs, temp_count,
        temps);
 }
 
@@ -2772,7 +2784,7 @@ void InstructionSelector::VisitWord32AtomicPairCompareExchange(OpIndex node) {
   } else {
     temps[temp_count++] = g.TempRegister(r3);
   }
-  Emit(code, output_count, outputs, arraysize(inputs), inputs, temp_count,
+  Emit(code, output_count, outputs, std::size(inputs), inputs, temp_count,
        temps);
 }
 
@@ -2936,7 +2948,7 @@ void InstructionSelector::VisitI32x4DotI8x16I7x16AddS(OpIndex node) {
   Emit(kArmI32x4DotI8x16AddS, g.DefineSameAsInput(node, 2),
        g.UseUniqueRegister(ternary.first()),
        g.UseUniqueRegister(ternary.second()),
-       g.UseUniqueRegister(ternary.third()), arraysize(temps), temps);
+       g.UseUniqueRegister(ternary.third()), std::size(temps), temps);
 }
 
 void InstructionSelector::VisitS128Const(OpIndex node) {
@@ -2977,13 +2989,9 @@ void InstructionSelector::VisitI32x4Splat(OpIndex node) {
 void InstructionSelector::VisitI16x8Splat(OpIndex node) {
   VisitRR(this, kArmI16x8Splat, node);
 }
-#endif  // V8_ENABLE_SIMD128
-
 void InstructionSelector::VisitI8x16Splat(OpIndex node) {
   VisitRR(this, kArmI8x16Splat, node);
 }
-
-#if V8_ENABLE_SIMD128
 #define SIMD_VISIT_EXTRACT_LANE(Type, Sign)                                \
   void InstructionSelector::Visit##Type##ExtractLane##Sign(OpIndex node) { \
     VisitRRI(this, kArm##Type##ExtractLane##Sign, node);                   \
@@ -3173,7 +3181,7 @@ void InstructionSelector::VisitI64x2Mul(OpIndex node) {
   const Simd128BinopOp& binop = Cast<Simd128BinopOp>(node);
   Emit(kArmI64x2Mul, g.DefineAsRegister(node),
        g.UseUniqueRegister(binop.left()), g.UseUniqueRegister(binop.right()),
-       arraysize(temps), temps);
+       std::size(temps), temps);
 }
 
 void InstructionSelector::VisitF32x4Sqrt(OpIndex node) {
@@ -3368,7 +3376,7 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
     return;
   }
   ArchOpcode opcode;
-  if (TryMatchArchShuffle(shuffle, arch_shuffles, arraysize(arch_shuffles),
+  if (TryMatchArchShuffle(shuffle, arch_shuffles, std::size(arch_shuffles),
                           is_swizzle, &opcode)) {
     VisitRRRShuffle(this, opcode, node, input0, input1);
     return;
@@ -3429,13 +3437,14 @@ void InstructionSelector::VisitInt64AbsWithOverflow(OpIndex node) {
   UNREACHABLE();
 }
 
+#if V8_ENABLE_SIMD128
 namespace {
 template <ArchOpcode opcode>
 void VisitBitMask(InstructionSelector* selector, OpIndex node) {
   ArmOperandGenerator g(selector);
   InstructionOperand temps[] = {g.TempSimd128Register()};
   selector->Emit(opcode, g.DefineAsRegister(node),
-                 g.UseRegister(selector->Get(node).input(0)), arraysize(temps),
+                 g.UseRegister(selector->Get(node).input(0)), std::size(temps),
                  temps);
 }
 }  // namespace
@@ -3443,8 +3452,6 @@ void VisitBitMask(InstructionSelector* selector, OpIndex node) {
 void InstructionSelector::VisitI8x16BitMask(OpIndex node) {
   VisitBitMask<kArmI8x16BitMask>(this, node);
 }
-
-#if V8_ENABLE_SIMD128
 void InstructionSelector::VisitI16x8BitMask(OpIndex node) {
   VisitBitMask<kArmI16x8BitMask>(this, node);
 }
@@ -3650,8 +3657,8 @@ InstructionSelector::AlignmentRequirements() {
       SomeUnalignedAccessUnsupported(req_aligned, req_aligned);
 }
 
-void InstructionSelector::EmitDecompressTaggedParam(
-    OpIndex node, InstructionOperand temp_op) {
+void InstructionSelector::EmitDecompressTaggedValue(OpIndex node,
+                                                    InstructionOperand src_op) {
   UNREACHABLE();
 }
 

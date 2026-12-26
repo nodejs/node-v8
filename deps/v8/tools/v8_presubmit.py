@@ -31,6 +31,7 @@ import hashlib
 md5er = hashlib.md5
 
 from contextlib import AbstractContextManager
+import importlib.util
 import io
 import json
 import multiprocessing
@@ -133,8 +134,8 @@ def ClangFormatWorker(command):
     # Run unchecked to only flag timeouts.
     subprocess.run(
         command, stderr=subprocess.PIPE, check=False, timeout=30)
-  except:
-    sys.stdout.write(f'Got a clang-format timeout with {command.pop()}\n')
+  except subprocess.TimeoutExpired:
+    sys.stdout.write(f'Got a clang-format timeout with {command[-1]}\n')
     return 1
   return 0
 
@@ -416,7 +417,7 @@ class CppLintProcessor(CacheableSourceFileProcessor):
 
   def GetPathsToSearch(self):
     dirs = ['include', 'samples', 'src']
-    test_dirs = ['cctest', 'common', 'fuzzer', 'inspector', 'unittests']
+    test_dirs = ['common', 'fuzzer', 'inspector', 'unittests']
     return dirs + [join('test', dir) for dir in test_dirs]
 
   def GetProcessorWorker(self):
@@ -516,15 +517,26 @@ class ClangFormatProcessor(CacheableSourceFileProcessor):
 
   def GetPathsToSearch(self):
     dirs = ['include', 'samples', 'src']
-    test_dirs = ['cctest', 'common', 'fuzzer', 'inspector', 'unittests']
+    test_dirs = ['common', 'fuzzer', 'inspector', 'unittests']
     return dirs + [join('test', dir) for dir in test_dirs]
 
   def GetProcessorWorker(self):
     return ClangFormatWorker
 
-  def GetProcessorScript(self):
-    arguments = ['--fail-on-incomplete-format', '--Werror', '-n']
-    return join(DEPS_DEPOT_TOOLS_PATH, 'clang_format.py'), arguments
+  def GetProcessorCommand(self):
+    # Load the checkout's wrapper, not an installed clang_format package.
+    wrapper = join(DEPS_DEPOT_TOOLS_PATH, 'clang_format.py')
+    spec = importlib.util.spec_from_file_location('clang_format', wrapper)
+    clang_format = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(clang_format)
+
+    # Resolve the binary once instead of starting Python for each file.
+    try:
+      command = [clang_format.FindClangFormatToolInChromiumTree()]
+    except clang_format.NotFoundError:
+      # Let the wrapper handle its usual PATH fallback.
+      command = [sys.executable, wrapper]
+    return command + ['--fail-on-incomplete-format', '--Werror', '-n']
 
 
 COPYRIGHT_HEADER_PATTERN = re.compile(
@@ -535,7 +547,9 @@ class SourceProcessor(SourceFileProcessor):
   Check that all files include a copyright notice and no trailing whitespaces.
   """
 
-  RELEVANT_EXTENSIONS = ['.js', '.cc', '.h', '.py', '.c', '.status', '.tq', '.g4']
+  RELEVANT_EXTENSIONS = [
+      '.js', '.mjs', '.cc', '.h', '.py', '.c', '.status', '.tq', '.g4'
+  ]
 
   def __init__(self):
     self.runtime_function_call_pattern = self.CreateRuntimeFunctionCallMatcher()
@@ -624,6 +638,8 @@ class SourceProcessor(SourceFileProcessor):
   IGNORE_COPYRIGHTS_DIRECTORIES = [
       "test/test262/local-tests",
       "test/mjsunit/wasm/bulk-memory-spec",
+      # Third-party MIT-licensed reproducer tests.
+      "test/mjsunit/harmony/async-module-ordinal-reset",
   ]
 
   def EndOfDeclaration(self, line):
@@ -641,8 +657,9 @@ class SourceProcessor(SourceFileProcessor):
       if '\t' in contents:
         print("%s contains tabs" % name)
         result = False
+    normalized_name = name.replace(os.sep, '/')
     if not base in SourceProcessor.IGNORE_COPYRIGHTS and \
-        not any(ignore_dir in name for ignore_dir
+        not any(ignore_dir in normalized_name for ignore_dir
                 in SourceProcessor.IGNORE_COPYRIGHTS_DIRECTORIES):
       if not COPYRIGHT_HEADER_PATTERN.search(contents):
         print("%s is missing a correct copyright header." % name)
@@ -815,7 +832,7 @@ class GCMoleProcessor(SourceFileProcessor):
     # TODO(https://crbug.com/v8/12660): These should be directories according
     # to the API, but in order to find the toplevel BUILD.gn, we'd need to walk
     # the entire project.
-    return ['BUILD.gn', 'test/cctest/BUILD.gn']
+    return ['BUILD.gn']
 
   def ProcessFiles(self, files):
     success = True

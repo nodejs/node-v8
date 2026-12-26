@@ -79,7 +79,7 @@ macro InnerNewJSPromise(implicit context: Context)(): JSPromise {
 
 macro NewPromiseFulfillReactionJobTask(
     implicit context: Context)(handlerContext: Context, argument: Object,
-    handler: Callable|JSGeneratorObject|Undefined,
+    handler: PromiseReactionHandler,
     promiseOrCapability: JSPromise|PromiseCapability|
     Undefined): PromiseFulfillReactionJobTask {
   @if(V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA) {
@@ -107,7 +107,7 @@ macro NewPromiseFulfillReactionJobTask(
 
 macro NewPromiseRejectReactionJobTask(
     implicit context: Context)(handlerContext: Context, argument: Object,
-    handler: Callable|JSGeneratorObject|Undefined,
+    handler: PromiseReactionHandler,
     promiseOrCapability: JSPromise|PromiseCapability|
     Undefined): PromiseRejectReactionJobTask {
   @if(V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA) {
@@ -250,16 +250,21 @@ transitioning macro RunContextPromiseHook(
 
 transitioning macro RunAnyPromiseHookInit(
     implicit context: Context)(promise: JSPromise, parent: Object): void {
-  const promiseHookFlags = PromiseHookFlags();
-  // Fast return if no hooks are set.
-  if (promiseHookFlags == 0) return;
-  @if(V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS) {
-    if (IsContextPromiseHookEnabled(promiseHookFlags)) {
-      RunContextPromiseHookInit(promise, parent);
+  // Use potentially unused variables.
+  const _unusedPromise = promise;
+  const _unusedParent = parent;
+  @if(V8_ENABLE_PROMISE_HOOKS) {
+    const promiseHookFlags = PromiseHookFlags();
+    // Fast return if no hooks are set.
+    if (promiseHookFlags == 0) return;
+    @if(V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS) {
+      if (IsContextPromiseHookEnabled(promiseHookFlags)) {
+        RunContextPromiseHookInit(promise, parent);
+      }
     }
-  }
-  if (IsIsolatePromiseHookEnabled(promiseHookFlags)) {
-    runtime::PromiseHookInit(promise, parent);
+    if (IsIsolatePromiseHookEnabled(promiseHookFlags)) {
+      runtime::PromiseHookInit(promise, parent);
+    }
   }
 }
 
@@ -303,8 +308,8 @@ transitioning macro NewJSPromise(
 macro NewPromiseReaction(
     implicit context: Context)(next: Zero|PromiseReaction,
     promiseOrCapability: JSPromise|PromiseCapability|Undefined,
-    fulfillHandler: Callable|Undefined,
-    rejectHandler: Callable|Undefined): PromiseReaction {
+    fulfillHandler: PromiseReactionHandler,
+    rejectHandler: PromiseReactionHandler): PromiseReaction {
   @if(V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA) {
     return new PromiseReaction{
       map: PromiseReactionMapConstant(),

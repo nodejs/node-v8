@@ -4,6 +4,7 @@
 
 #include "src/compiler/js-native-context-specialization.h"
 
+#include <iterator>
 #include <optional>
 
 #include "src/api/api.h"
@@ -302,7 +303,7 @@ Reduction JSNativeContextSpecialization::ReduceJSAsyncFunctionReject(
   Node* parameters[] = {promise};
   frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kAsyncFunctionLazyDeoptContinuation, context,
-      parameters, arraysize(parameters), frame_state,
+      parameters, std::size(parameters), frame_state,
       ContinuationFrameStateMode::LAZY);
 
   // Disable the additional debug event for the rejection since a
@@ -338,7 +339,7 @@ Reduction JSNativeContextSpecialization::ReduceJSAsyncFunctionResolve(
   Node* parameters[] = {promise};
   frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kAsyncFunctionLazyDeoptContinuation, context,
-      parameters, arraysize(parameters), frame_state,
+      parameters, std::size(parameters), frame_state,
       ContinuationFrameStateMode::LAZY);
 
   effect = graph()->NewNode(javascript()->ResolvePromise(), promise, value,
@@ -371,8 +372,11 @@ Reduction JSNativeContextSpecialization::ReduceJSAdd(Node* node) {
   // nevertheless find a better home for this at some point.
   DCHECK_EQ(IrOpcode::kJSAdd, node->opcode());
 
-  Node* const lhs = node->InputAt(0);
-  Node* const rhs = node->InputAt(1);
+  // Unwrap value identities (e.g. TypeGuard) up front since the matchers below
+  // pierce them, while CreateStringConstant and StringCanSafelyBeRead inspect
+  // the constant node's opcode directly.
+  Node* const lhs = SkipValueIdentities(node->InputAt(0));
+  Node* const rhs = SkipValueIdentities(node->InputAt(1));
 
   std::optional<size_t> lhs_len = GetMaxStringLength(broker(), lhs);
   std::optional<size_t> rhs_len = GetMaxStringLength(broker(), rhs);
@@ -460,7 +464,7 @@ Reduction
 JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
     Node* node) {
   JSFindNonDefaultConstructorOrConstructNode n(node);
-  Node* this_function = n.this_function();
+  Node* super_constructor = n.super_constructor();
   Node* new_target = n.new_target();
   Node* effect = n.effect();
   Control control = n.control();
@@ -482,14 +486,14 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
   // Tools would always see the full stack trace.
 
   // Check if the input is a known JSFunction.
-  HeapObjectMatcher m(this_function);
+  HeapObjectMatcher m(super_constructor);
   if (!m.HasResolvedValue() || !m.Ref(broker()).IsJSFunction()) {
     return NoChange();
   }
 
-  JSFunctionRef this_function_ref = m.Ref(broker()).AsJSFunction();
-  MapRef function_map = this_function_ref.map(broker());
-  HeapObjectRef current = function_map.prototype(broker());
+  JSFunctionRef super_constructor_ref = m.Ref(broker()).AsJSFunction();
+  MapRef super_constructor_map = super_constructor_ref.map(broker());
+  HeapObjectRef current = super_constructor_ref;
   // The uppermost JSFunction on the class hierarchy (above it, there can be
   // other JSObjects, e.g., Proxies).
   OptionalJSObjectRef last_function;
@@ -523,6 +527,21 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
     if (kind != FunctionKind::kDefaultDerivedConstructor) {
       // The hierarchy walk will end here; this is the last change to bail out
       // before creating new nodes.
+      if (kind == FunctionKind::kDefaultBaseConstructor) {
+        // Creating the instance reads new_target.prototype, which can run user
+        // code unless new_target is a JSFunction with a prototype slot (e.g. if
+        // it's a Proxy or a bound function). Only reduce if new_target is
+        // known to be such a function; otherwise, the generic
+        // FindNonDefaultConstructorOrConstruct call leaves creating the
+        // instance to the regular Construct path. We don't check a non-constant
+        // new_target at runtime.
+        // TODO(marja): Handle non-constant new_targets too.
+        HeapObjectMatcher new_target_matcher(new_target);
+        if (!new_target_matcher.HasResolvedValue() ||
+            !new_target_matcher.Ref(broker()).IsJSFunctionWithPrototype()) {
+          return NoChange();
+        }
+      }
       if (!dependencies()->DependOnArrayIteratorProtector()) {
         return NoChange();
       }
@@ -532,7 +551,7 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
         return_value = jsgraph()->BooleanConstant(true);
 
         // Generate a builtin call for creating the instance.
-        Node* constructor =
+        Node* base_constructor =
             jsgraph()->ConstantNoHole(current_function, broker());
 
         // In the current FrameState setup, the two outputs of this bytecode are
@@ -559,7 +578,7 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
             OutputFrameStateCombine::PokeAt(old_poke_offset - 1));
 
         effect = ctor_or_instance = graph()->NewNode(
-            jsgraph()->javascript()->Create(), constructor, new_target,
+            jsgraph()->javascript()->Create(), base_constructor, new_target,
             n.context(), new_frame_state, effect, control);
       } else {
         return_value = jsgraph()->BooleanConstant(false);
@@ -573,8 +592,11 @@ JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct(
     current = current_function.map(broker()).prototype(broker());
   }
 
-  dependencies()->DependOnStablePrototypeChain(
-      function_map, WhereToStart::kStartAtReceiver, last_function);
+  DCHECK(last_function.has_value());
+  if (!super_constructor_ref.equals(last_function.value())) {
+    dependencies()->DependOnStablePrototypeChain(
+        super_constructor_map, WhereToStart::kStartAtReceiver, last_function);
+  }
 
   // Update the uses of {node}.
   for (Edge edge : node->use_edges()) {
@@ -657,8 +679,8 @@ Reduction JSNativeContextSpecialization::ReduceJSInstanceOf(Node* node) {
     NodeProperties::ReplaceValueInput(node, constructor, 0);
     NodeProperties::ReplaceValueInput(node, object, 1);
     NodeProperties::ReplaceEffectInput(node, effect);
-    static_assert(n.FeedbackVectorIndex() == 2);
-    node->RemoveInput(n.FeedbackVectorIndex());
+    static_assert(JSInstanceOfNode::FeedbackVectorIndex() == 2);
+    node->RemoveInput(JSInstanceOfNode::FeedbackVectorIndex());
     NodeProperties::ChangeOp(node, javascript()->OrdinaryHasInstance());
     return Changed(node).FollowedBy(ReduceJSOrdinaryHasInstance(node));
   }
@@ -918,7 +940,7 @@ Reduction JSNativeContextSpecialization::ReduceJSPromiseResolve(Node* node) {
   Node* parameters[] = {promise};
   frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kAsyncFunctionLazyDeoptContinuation, context,
-      parameters, arraysize(parameters), frame_state,
+      parameters, std::size(parameters), frame_state,
       ContinuationFrameStateMode::LAZY);
 
   effect = graph()->NewNode(javascript()->ResolvePromise(), promise, value,
@@ -1044,6 +1066,13 @@ Reduction JSNativeContextSpecialization::ReduceGlobalAccess(
       return NoChange();
     } else if (property_cell_type == PropertyCellType::kUndefined) {
       return NoChange();
+    } else if (property_cell_type == PropertyCellType::kConstant) {
+      if (property_cell_value.IsString() &&
+          !property_cell_value.IsInternalizedString()) {
+        // We cannot guarantee that a non-internalized string's canonical
+        // identity stays the same due to internalization and ThinStrings.
+        return NoChange();
+      }
     } else if (property_cell_type == PropertyCellType::kConstantType) {
       // We rely on stability further below.
       if (property_cell_value.IsHeapObject() &&
@@ -1235,7 +1264,7 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadGlobal(Node* node) {
     Control control = n.control();
     ContextRef script_context_ref = feedback.script_context();
     Node* script_context =
-        jsgraph()->ConstantNoHole(script_context_ref, broker());
+        jsgraph()->HeapConstantNoHole(script_context_ref.object());
     Node* value;
     if (script_context_ref.scope_info(broker()).HasContextCells() &&
         !feedback.immutable()) {
@@ -1279,7 +1308,7 @@ Reduction JSNativeContextSpecialization::ReduceJSStoreGlobal(Node* node) {
     Node* frame_state = n.frame_state();
     ContextRef script_context_ref = feedback.script_context();
     Node* script_context =
-        jsgraph()->ConstantNoHole(script_context_ref, broker());
+        jsgraph()->HeapConstantNoHole(script_context_ref.object());
     if (script_context_ref.scope_info(broker()).HasContextCells()) {
       effect = control =
           graph()->NewNode(javascript()->StoreContext(0, feedback.slot_index()),
@@ -1299,78 +1328,6 @@ Reduction JSNativeContextSpecialization::ReduceJSStoreGlobal(Node* node) {
     DCHECK(feedback.IsMegamorphic());
     return NoChange();
   }
-}
-
-Reduction JSNativeContextSpecialization::ReduceMegaDOMPropertyAccess(
-    Node* node, Node* value, MegaDOMPropertyAccessFeedback const& feedback,
-    FeedbackSource const& source) {
-  DCHECK(node->opcode() == IrOpcode::kJSLoadNamed ||
-         node->opcode() == IrOpcode::kJSLoadProperty);
-  // TODO(mslekova): Add support and tests for kJSLoadNamedFromSuper.
-  static_assert(JSLoadNamedNode::ObjectIndex() == 0 &&
-                    JSLoadPropertyNode::ObjectIndex() == 0,
-                "Assumptions about ObjectIndex have changed, please update "
-                "this function.");
-
-  Node* effect = NodeProperties::GetEffectInput(node);
-  Node* control = NodeProperties::GetControlInput(node);
-  Node* frame_state = NodeProperties::GetFrameStateInput(node);
-
-  Node* lookup_start_object = NodeProperties::GetValueInput(node, 0);
-
-  if (!dependencies()->DependOnMegaDOMProtector()) {
-    return NoChange();
-  }
-
-  FunctionTemplateInfoRef function_template_info = feedback.info();
-
-  // TODO(mslekova): This could be a new InstanceTypeCheck operator
-  // that gets lowered later on (e.g. during generic lowering).
-  Node* receiver_map = effect =
-      graph()->NewNode(simplified()->LoadField(AccessBuilder::ForMap()),
-                       lookup_start_object, effect, control);
-  Node* receiver_instance_type = effect = graph()->NewNode(
-      simplified()->LoadField(AccessBuilder::ForMapInstanceType()),
-      receiver_map, effect, control);
-
-  if (function_template_info.is_signature_undefined(broker())) {
-    // Signature is undefined, enough to check if the receiver is a JSApiObject.
-    Node* check =
-        graph()->NewNode(simplified()->NumberEqual(), receiver_instance_type,
-                         jsgraph()->ConstantNoHole(JS_API_OBJECT_TYPE));
-    effect = graph()->NewNode(
-        simplified()->CheckIf(DeoptimizeReason::kWrongInstanceType), check,
-        effect, control);
-  } else {
-    // Calling out to builtin to do signature check.
-    Callable callable = Builtins::CallableFor(
-        isolate(), Builtin::kCallFunctionTemplate_CheckCompatibleReceiver);
-    int stack_arg_count = callable.descriptor().GetStackParameterCount() +
-                          1 /* implicit receiver */;
-
-    CallDescriptor* call_descriptor = Linkage::GetStubCallDescriptor(
-        graph()->zone(), callable.descriptor(), stack_arg_count,
-        CallDescriptor::kNeedsFrameState, Operator::kNoProperties);
-
-    Node* inputs[8] = {
-        jsgraph()->HeapConstantNoHole(callable.code()),
-        jsgraph()->ConstantNoHole(function_template_info, broker()),
-        jsgraph()->Int32Constant(stack_arg_count),
-        lookup_start_object,
-        jsgraph()->ConstantNoHole(native_context(), broker()),
-        frame_state,
-        effect,
-        control};
-
-    value = effect = control =
-        graph()->NewNode(common()->Call(call_descriptor), 8, inputs);
-    return Replace(value);
-  }
-
-  value = InlineApiCall(lookup_start_object, frame_state, nullptr /*value*/,
-                        &effect, &control, function_template_info, source);
-  ReplaceWithValue(node, value, effect, control);
-  return Replace(value);
 }
 
 Reduction JSNativeContextSpecialization::ReduceNamedAccess(
@@ -2023,7 +1980,7 @@ Reduction JSNativeContextSpecialization::ReduceJSGetIterator(Node* node) {
   Node* lazy_deopt_parameters[] = {receiver, call_slot, call_feedback};
   Node* lazy_deopt_frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kGetIteratorWithFeedbackLazyDeoptContinuation,
-      context, lazy_deopt_parameters, arraysize(lazy_deopt_parameters),
+      context, lazy_deopt_parameters, std::size(lazy_deopt_parameters),
       frame_state, ContinuationFrameStateMode::LAZY);
   Node* load_property =
       graph()->NewNode(load_op, receiver, n.feedback_vector(), context,
@@ -2078,7 +2035,7 @@ Reduction JSNativeContextSpecialization::ReduceJSGetIterator(Node* node) {
   Node* parameters[] = {receiver, load_property, call_slot, call_feedback};
   Node* eager_deopt_frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kCallIteratorWithFeedback, context, parameters,
-      arraysize(parameters), frame_state, ContinuationFrameStateMode::EAGER);
+      std::size(parameters), frame_state, ContinuationFrameStateMode::EAGER);
   Node* deopt_checkpoint = graph()->NewNode(
       common()->Checkpoint(), eager_deopt_frame_state, effect, control);
   effect = deopt_checkpoint;
@@ -2299,8 +2256,7 @@ Reduction JSNativeContextSpecialization::ReduceElementAccess(
     if (reduction.Changed()) return reduction;
   }
 
-  if (!refined_feedback.transition_groups().empty() &&
-      refined_feedback.HasOnlyStringMaps(broker())) {
+  if (refined_feedback.HasOnlyStringMaps(broker())) {
     return ReduceElementAccessOnString(node, index, value,
                                        refined_feedback.keyed_mode());
   }
@@ -2611,8 +2567,8 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
          node->opcode() == IrOpcode::kJSDefineKeyedOwnProperty);
   DCHECK_GE(node->op()->ControlOutputCount(), 1);
 
-  ProcessedFeedback const* feedback = &broker()->GetFeedbackForPropertyAccess(
-      source, access_mode, static_name, v8_flags.homomorphic_ic);
+  ProcessedFeedback const* feedback =
+      &broker()->GetFeedbackForPropertyAccess(source, access_mode, static_name);
 
   if (feedback->kind() == ProcessedFeedback::kElementAccess &&
       feedback->AsElementAccess().transition_groups().empty()) {
@@ -2640,11 +2596,6 @@ Reduction JSNativeContextSpecialization::ReducePropertyAccess(
       return ReduceHomomorphicAccess(node, value,
                                      feedback->AsHomomorphicPropertyAccess(),
                                      access_mode, key);
-    case ProcessedFeedback::kMegaDOMPropertyAccess:
-      DCHECK_EQ(access_mode, AccessMode::kLoad);
-      DCHECK_NULL(key);
-      return ReduceMegaDOMPropertyAccess(
-          node, value, feedback->AsMegaDOMPropertyAccess(), source);
     case ProcessedFeedback::kElementAccess:
       DCHECK_EQ(feedback->AsElementAccess().keyed_mode().access_mode(),
                 access_mode);
@@ -2787,8 +2738,7 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadPropertyWithEnumeratedKey(
     PropertyAccess const& p = n.Parameters();
 
     ProcessedFeedback const& feedback = broker()->GetFeedbackForPropertyAccess(
-        FeedbackSource(p.feedback()), AccessMode::kLoad, std::nullopt,
-        v8_flags.homomorphic_ic);
+        FeedbackSource(p.feedback()), AccessMode::kLoad, std::nullopt);
     // When the feedback is uninitialized, it is either a load from a
     // {GetEnumeratedKeyedProperty} which always hits the enum cache, or a
     // keyed load that had never been reached. In either case, we can check
@@ -2840,11 +2790,13 @@ Reduction JSNativeContextSpecialization::ReduceJSLoadPropertyWithEnumeratedKey(
       simplified()->CheckIf(DeoptimizeReason::kWrongEnumIndices), check, effect,
       control);
 
-  // Determine the key from the {enum_indices}.
+  // Determine the key from the {enum_indices}, keeping the enumerator map alive
+  // so that a GC before the load cannot right-trim the shared index array.
   Node* key = effect = graph()->NewNode(
       simplified()->LoadElement(
           AccessBuilder::ForFixedArrayElement(PACKED_SMI_ELEMENTS)),
       enum_indices, index, effect, control);
+  effect = graph()->NewNode(common()->Retain(), cache_type, effect);
 
   // Load the actual field value.
   Node* value = effect = graph()->NewNode(simplified()->LoadFieldByIndex(),
@@ -2882,6 +2834,14 @@ Reduction JSNativeContextSpecialization::ReduceJSDefineKeyedOwnProperty(
   JSDefineKeyedOwnPropertyNode n(node);
   PropertyAccess const& p = n.Parameters();
   if (!p.feedback().IsValid()) return NoChange();
+
+  NumberMatcher mflags(n.flags());
+  CHECK(mflags.HasResolvedValue());
+  DefineKeyedOwnPropertyFlags cflags(mflags.ResolvedValue());
+  if (cflags & DefineKeyedOwnPropertyFlag::kSetFunctionName) {
+    return NoChange();
+  }
+
   return ReducePropertyAccess(node, n.key(), std::nullopt, n.value(),
                               FeedbackSource(p.feedback()),
                               AccessMode::kDefine);
@@ -2920,12 +2880,13 @@ Node* JSNativeContextSpecialization::InlinePropertyGetterCall(
     }
     value = InlineApiCall(receiver, frame_state, nullptr, effect, control,
                           constant.AsFunctionTemplateInfo(), FeedbackSource());
+    if (value == nullptr) return nullptr;
   }
   // Remember to rewire the IfException edge if this is inside a try-block.
   if (if_exceptions != nullptr) {
     // Create the appropriate IfException/IfSuccess projections.
     Node* const if_exception =
-        graph()->NewNode(common()->IfException(), *control, *effect);
+        graph()->NewNode(common()->IfException(), *effect, *control);
     Node* const if_success = graph()->NewNode(common()->IfSuccess(), *control);
     if_exceptions->push_back(if_exception);
     *control = if_success;
@@ -2933,7 +2894,7 @@ Node* JSNativeContextSpecialization::InlinePropertyGetterCall(
   return value;
 }
 
-void JSNativeContextSpecialization::InlinePropertySetterCall(
+bool JSNativeContextSpecialization::InlinePropertySetterCall(
     Node* receiver, Node* value, Node* context, Node* frame_state,
     Node** effect, Node** control, ZoneVector<Node*>* if_exceptions,
     PropertyAccessInfo const& access_info) {
@@ -2949,18 +2910,22 @@ void JSNativeContextSpecialization::InlinePropertySetterCall(
         target, receiver, value, feedback, context, frame_state, *effect,
         *control);
   } else {
-    InlineApiCall(receiver, frame_state, value, effect, control,
-                  constant.AsFunctionTemplateInfo(), FeedbackSource());
+    if (InlineApiCall(receiver, frame_state, value, effect, control,
+                      constant.AsFunctionTemplateInfo(),
+                      FeedbackSource()) == nullptr) {
+      return false;
+    }
   }
   // Remember to rewire the IfException edge if this is inside a try-block.
   if (if_exceptions != nullptr) {
     // Create the appropriate IfException/IfSuccess projections.
     Node* const if_exception =
-        graph()->NewNode(common()->IfException(), *control, *effect);
+        graph()->NewNode(common()->IfException(), *effect, *control);
     Node* const if_success = graph()->NewNode(common()->IfSuccess(), *control);
     if_exceptions->push_back(if_exception);
     *control = if_success;
   }
+  return true;
 }
 
 namespace {
@@ -2979,29 +2944,17 @@ CallDescriptor* PushRegularApiCallInputs(
                               ? Builtin::kCallApiCallbackOptimizedNoProfiling
                               : Builtin::kCallApiCallbackOptimized);
 
-  const ZoneVector<CFunctionInfoWithDetails> overloads =
-      function_template_info.c_functions_with_signatures(broker);
-  const uint32_t overloads_count = static_cast<uint32_t>(overloads.size());
-  ZoneVector<Address> c_functions(overloads_count, jsgraph->zone());
-  ZoneVector<const CFunctionInfo*> c_signatures(overloads_count,
-                                                jsgraph->zone());
-  for (uint32_t i = 0; i < overloads_count; ++i) {
-    c_functions[i] = overloads[i].address;
-    c_signatures[i] = overloads[i].signature;
-  }
-
   Node* func_templ =
       jsgraph->HeapConstantNoHole(function_template_info.object());
   ApiFunction function(function_template_info.callback(broker));
   Node* function_reference = jsgraph->graph()->NewNode(
       jsgraph->common()->ExternalConstant(ExternalReference::Create(
-          jsgraph->isolate(), &function, ExternalReference::DIRECT_API_CALL,
-          c_functions.data(), c_signatures.data(), overloads_count)));
+          &function, ExternalReference::DIRECT_API_CALL)));
   Node* code = jsgraph->HeapConstantNoHole(call_api_callback.code());
 
   // Add CallApiCallbackStub's register argument as well.
   Node* context =
-      jsgraph->ConstantNoHole(broker->target_native_context(), broker);
+      jsgraph->HeapConstantNoHole(broker->target_native_context().object());
   inputs[cursor++] = code;
   inputs[cursor++] = function_reference;
   inputs[cursor++] = jsgraph->ConstantNoHole(argc);
@@ -3048,8 +3001,9 @@ Node* JSNativeContextSpecialization::InlineApiCall(
       broker(), function_template_info, argc);
 
   if (c_function.address) {
-    const int input_count = 14;
-    Node* inputs[input_count];
+    DCHECK_EQ(static_cast<int>(c_function.signature->ArgumentCount()),
+              argc + 1);
+    Node* inputs[7];
 
     int cursor = 0;
     inputs[cursor++] = receiver;
@@ -3058,18 +3012,15 @@ Node* JSNativeContextSpecialization::InlineApiCall(
     }
     inputs[cursor++] =
         jsgraph()->ConstantNoHole(maybe_callback_data.value(), broker());
-
-    auto call_descriptor = PushRegularApiCallInputs(
-        jsgraph(), broker(), receiver, frame_state, value, effect, control,
-        function_template_info, inputs, cursor);
-
-    // The input_count is constant, but getters have less parameters than
-    // setters.
-    DCHECK_LE(cursor, input_count);
+    inputs[cursor++] = jsgraph()->HeapConstantNoHole(
+        broker()->target_native_context().object());
+    inputs[cursor++] = frame_state;
+    DCHECK_EQ(cursor, FastApiCallNode::ArityForArgc(argc + 1));
+    inputs[cursor++] = *effect;
+    inputs[cursor++] = *control;
 
     return *effect = *control = graph()->NewNode(
-               simplified()->FastApiCall(c_function, feedback, call_descriptor),
-               cursor, inputs);
+               simplified()->FastApiCall(c_function, feedback), cursor, inputs);
   }
 
   Node* inputs[11];
@@ -3087,6 +3038,14 @@ JSNativeContextSpecialization::BuildPropertyLoad(
     Node* lookup_start_object, Node* receiver, Node* context, Node* frame_state,
     Node* effect, Node* control, NameRef name, ZoneVector<Node*>* if_exceptions,
     PropertyAccessInfo const& access_info, FeedbackSource const& source) {
+  // A super load uses the receiver as the this value for the length getter.
+  // It may itself be a TypedArray with a different length or elements kind.
+  // The access info only describes the lookup-start object, so use the
+  // generic super load in this case.
+  if (access_info.IsTypedArrayLength() && receiver != lookup_start_object) {
+    return {};
+  }
+
   // Determine actual holder and perform prototype chain checks.
   OptionalJSObjectRef holder = access_info.holder();
   if (holder.has_value() && !access_info.HasDictionaryHolder()) {
@@ -3121,35 +3080,12 @@ JSNativeContextSpecialization::BuildPropertyLoad(
     value = graph()->NewNode(simplified()->StringWrapperLength(),
                              lookup_start_object);
   } else if (access_info.IsTypedArrayLength()) {
-    if (receiver != lookup_start_object) {
-      // We're accessing the TypedArray length via a prototype (a TypedArray
-      // object in the prototype chain, objects below it not having a "length"
-      // property, reading via super.length). That will throw a TypeError.
-      value = effect = control = graph()->NewNode(
-          javascript()->CallRuntime(Runtime::kThrowTypeError, 3),
-          jsgraph()->ConstantNoHole(
-              static_cast<int>(MessageTemplate::kIncompatibleMethodReceiver)),
-          jsgraph()->HeapConstantNoHole(factory()->TypedArrayLength_string()),
-          receiver, context, frame_state, effect, control);
-
-      // Remember to rewire the IfException edge if this is inside a try-block.
-      if (if_exceptions != nullptr) {
-        // Create the appropriate IfException/IfSuccess projections.
-        Node* const if_exception =
-            graph()->NewNode(common()->IfException(), control, effect);
-        Node* const if_success =
-            graph()->NewNode(common()->IfSuccess(), control);
-        if_exceptions->push_back(if_exception);
-        control = if_success;
-      }
-
-    } else {
-      const ZoneVector<MapRef>& maps = access_info.lookup_start_object_maps();
-      DCHECK_EQ(maps.size(), 1);
-      value = effect = graph()->NewNode(
-          simplified()->TypedArrayLength(maps[0].elements_kind()),
-          lookup_start_object, effect, control);
-    }
+    DCHECK_EQ(receiver, lookup_start_object);
+    const ZoneVector<MapRef>& maps = access_info.lookup_start_object_maps();
+    DCHECK_EQ(maps.size(), 1);
+    value = effect = graph()->NewNode(
+        simplified()->TypedArrayLength(maps[0].elements_kind()),
+        lookup_start_object, effect, control);
   } else {
     DCHECK(access_info.IsDataField() || access_info.IsFastDataConstant() ||
            access_info.IsDictionaryProtoDataConstant() ||
@@ -3246,8 +3182,11 @@ JSNativeContextSpecialization::BuildPropertyStore(
 
   // Generate the actual property access.
   if (access_info.IsFastAccessorConstant()) {
-    InlinePropertySetterCall(receiver, value, context, frame_state, &effect,
-                             &control, if_exceptions, access_info);
+    if (!InlinePropertySetterCall(receiver, value, context, frame_state,
+                                  &effect, &control, if_exceptions,
+                                  access_info)) {
+      return {};
+    }
   } else {
     DCHECK(access_info.IsDataField() || access_info.IsFastDataConstant());
     DCHECK(access_mode == AccessMode::kStore ||
@@ -3261,8 +3200,7 @@ JSNativeContextSpecialization::BuildPropertyStore(
     Node* storage = receiver;
     if (!field_index.is_inobject()) {
       storage = effect = graph()->NewNode(
-          simplified()->LoadField(
-              AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer()),
+          simplified()->LoadField(AccessBuilder::ForJSObjectPropertiesOrHash()),
           storage, effect, control);
     }
     // AccessMode::kStoreInLiteral (from DefineNamedOwnPropertyInLiteral and
@@ -3411,6 +3349,12 @@ JSNativeContextSpecialization::BuildPropertyStore(
         storage = effect = BuildExtendPropertiesBackingStore(
             original_map, storage, effect, control);
 
+        // Start the observable region after reallocating {storage} so that
+        // regions are not nested while still marking the initializing property
+        // store below as inside the transitioning region.
+        effect = graph()->NewNode(
+            common()->BeginRegion(RegionObservability::kObservable), effect);
+
         // Perform the actual store.
         effect = graph()->NewNode(simplified()->StoreField(field_access),
                                   storage, value, effect, control);
@@ -3419,9 +3363,10 @@ JSNativeContextSpecialization::BuildPropertyStore(
         field_access = AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer();
         value = storage;
         storage = receiver;
+      } else {
+        effect = graph()->NewNode(
+            common()->BeginRegion(RegionObservability::kObservable), effect);
       }
-      effect = graph()->NewNode(
-          common()->BeginRegion(RegionObservability::kObservable), effect);
       effect = graph()->NewNode(simplified()->StoreField(field_access), storage,
                                 value, effect, control);
       // We store the map only at the end of the transition to avoid a potential
@@ -3534,7 +3479,7 @@ JSNativeContextSpecialization::BuildPrototypeProxyElementAccess(
     Node* lazy_deopt_parameters[] = {proxy_target, index};
     Node* call_frame_state = CreateStubBuiltinContinuationFrameState(
         jsgraph(), Builtin::kProxyGetPropertyTrapResultLazyDeoptContinuation,
-        context, lazy_deopt_parameters, arraysize(lazy_deopt_parameters),
+        context, lazy_deopt_parameters, std::size(lazy_deopt_parameters),
         frame_state, ContinuationFrameStateMode::LAZY);
     value = effect = control = graph()->NewNode(
         jsgraph()->javascript()->Call(JSCallNode::ArityForArgc(3),
@@ -3553,7 +3498,7 @@ JSNativeContextSpecialization::BuildPrototypeProxyElementAccess(
                                      language_mode_smi};
     Node* call_frame_state = CreateStubBuiltinContinuationFrameState(
         jsgraph(), Builtin::kProxySetPropertyTrapResultLazyDeoptContinuation,
-        context, lazy_deopt_parameters, arraysize(lazy_deopt_parameters),
+        context, lazy_deopt_parameters, std::size(lazy_deopt_parameters),
         frame_state, ContinuationFrameStateMode::LAZY);
     call = effect = control = graph()->NewNode(
         jsgraph()->javascript()->Call(JSCallNode::ArityForArgc(4),
@@ -4424,7 +4369,7 @@ Node* JSNativeContextSpecialization::BuildExtendPropertiesBackingStore(
   // it unclear what the best approach is here.
   DCHECK_EQ(map.UnusedPropertyFields(), 0);
   FieldStorageLocation offset = map.NextFreeFieldStorageLocation();
-  DCHECK(!offset.is_in_object);
+  SBXCHECK(!offset.is_in_object);
   int length =
       offset.offset_in_words - OFFSET_OF_DATA_START(FixedArray) / kTaggedSize;
   // Under normal circumstances, NextFreeFieldStorageLocation()'s offset will
@@ -4435,52 +4380,18 @@ Node* JSNativeContextSpecialization::BuildExtendPropertiesBackingStore(
   SBXCHECK_GE(length, 0);
   int new_length = length + JSObject::kFieldsAdded;
 
-  // Find the descriptor index corresponding to the first out-of-object
-  // property.
-  DescriptorArrayRef descs = map.instance_descriptors(broker());
-  InternalIndex first_out_of_object_descriptor(map.GetInObjectProperties());
-  InternalIndex number_of_descriptors(descs.object()->number_of_descriptors());
-  for (InternalIndex i = first_out_of_object_descriptor;
-       i < number_of_descriptors; ++i) {
-    PropertyDetails details = descs.GetPropertyDetails(i);
-    // Skip over non-field properties.
-    if (details.location() != PropertyLocation::kField) {
-      continue;
-    }
-    // Skip over in-object fields.
-    // TODO(leszeks): We could make this smarter, like a binary search.
-    if (details.is_in_object()) {
-      continue;
-    }
-    first_out_of_object_descriptor = i;
-    break;
-  }
-
   // Collect the field values from the {properties}.
   ZoneVector<std::pair<Node*, Representation>> values(zone());
   values.reserve(new_length);
 
-  // Walk the property descriptors alongside the property values, to make
-  // sure to get and store them with the right machine type.
-  InternalIndex descriptor = first_out_of_object_descriptor;
-  for (int i = 0; i < length; ++i, ++descriptor) {
-    PropertyDetails details = descs.GetPropertyDetails(descriptor);
-    while (details.location() != PropertyLocation::kField) {
-      ++descriptor;
-      details = descs.GetPropertyDetails(descriptor);
-    }
-    DCHECK(!details.is_in_object());
-    DCHECK_EQ(i, PropertyArray::OffsetInWordsToIndex(details.field_offset()));
-    Representation repr = details.representation();
-    MapRef field_owner_map = map.FindFieldOwner(broker(), descriptor);
-    dependencies()->DependOnFieldRepresentation(map, field_owner_map,
-                                                descriptor, repr);
-    Node* value = effect = graph()->NewNode(
-        simplified()->LoadField(
-            AccessBuilder::ForPropertyArraySlot(i, repr, false)),
-        properties, effect, control);
-    values.push_back({value, repr});
-  }
+  dependencies()->DependOnOutOfObjectFieldRepresentations(
+      map, length, [&](int i, Representation repr) {
+        Node* value = effect = graph()->NewNode(
+            simplified()->LoadField(
+                AccessBuilder::ForPropertyArraySlot(i, repr, false)),
+            properties, effect, control);
+        values.push_back({value, repr});
+      });
   // Initialize the new fields to undefined.
   for (int i = 0; i < JSObject::kFieldsAdded; ++i) {
     values.push_back(

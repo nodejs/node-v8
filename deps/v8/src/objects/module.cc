@@ -164,7 +164,7 @@ void Module::ResetGraph(Isolate* isolate, Handle<Module> module) {
         Reset(isolate, m);
 
         const uint32_t requested_modules_len =
-            requested_modules->ulength().value();
+            requested_modules->length().value();
         for (uint32_t i = 0; i < requested_modules_len; ++i) {
           Handle<Object> descendant(requested_modules->get(i), isolate);
           if (Handle<Module> requested_module;
@@ -192,13 +192,13 @@ void Module::Reset(
   if (!TryCast(module, &stm)) {
     DirectHandle<ObjectHashTable> exports = ObjectHashTable::New(
         isolate,
-        Cast<SyntheticModule>(*module)->export_names()->ulength().value());
+        Cast<SyntheticModule>(*module)->export_names()->length().value());
     module->set_exports(*exports);
     TransitionStatus<kUnlinked>(module);
     return;
   }
   DirectHandle<ObjectHashTable> exports =
-      ObjectHashTable::New(isolate, stm->regular_exports()->ulength().value());
+      ObjectHashTable::New(isolate, stm->regular_exports()->length().value());
   SourceTextModule::Reset(isolate, stm);
   module->set_exports(*exports);
   TransitionStatus<kUnlinked>(module);
@@ -272,7 +272,7 @@ bool Module::PrepareInstantiate(Isolate* isolate, Handle<Module> module,
       [&](Handle<InState<Module, kUnlinked>> unlinked) {
         Handle<InState<Module, kPreLinking>> pre_linking =
             TransitionStatus<kPreLinking>(unlinked);
-        STACK_CHECK(isolate, false);
+        STACK_CHECK_VALUE(isolate, false);
         if (Handle<InState<SourceTextModule, kPreLinking>> stm;
             TryCast(pre_linking, &stm)) {
           return SourceTextModule::PrepareInstantiate(isolate, stm, context,
@@ -295,7 +295,7 @@ bool Module::FinishInstantiate(
       [](DirectHandle<InState<Module, kLinking, kLinked, kEvaluatingAsync,
                               kEvaluated, kEvaluatedError>>) { return true; },
       [&](Handle<InState<Module, kPreLinking>> pre_linking) {
-        STACK_CHECK(isolate, false);
+        STACK_CHECK_VALUE(isolate, false);
         if (Handle<InState<SourceTextModule, kPreLinking>> stm;
             TryCast(pre_linking, &stm)) {
           return SourceTextModule::FinishInstantiate(
@@ -446,15 +446,10 @@ MaybeDirectHandle<JSPromise> Module::Evaluate(Isolate* isolate,
 // https://tc39.es/proposal-defer-import-eval/#sec-EvaluateModuleSync
 bool Module::EvaluateModuleSync(Isolate* isolate, Handle<Module> module) {
   // 2. If ReadyForSyncExecution(module) is false, throw a TypeError exception.
-  {
-    Zone zone(isolate->allocator(), ZONE_NAME);
-    UnorderedModuleSet seen_modules(&zone);
-    if (!SourceTextModule::ReadyForSyncExecution(isolate, module,
-                                                 &seen_modules)) {
-      isolate->Throw(*isolate->factory()->NewTypeError(
-          MessageTemplate::kNotReadyForSyncExec));
-      return false;
-    }
+  if (!module->ReadyForSyncExecution(isolate)) {
+    isolate->Throw(*isolate->factory()->NewTypeError(
+        MessageTemplate::kNotReadyForSyncExec));
+    return false;
   }
 
   // A side-effect-free debug-evaluate must not start the evaluation.
@@ -516,10 +511,11 @@ Handle<Cell> Module::GetModuleNamespaceCell(Isolate* isolate,
     return handle(Cast<Cell>(maybe_cell), isolate);
   }
   Handle<Cell> cell = isolate->factory()->NewCell();
+  // Background compiler threads read the cell (see ExportsFinalized).
   if (phase == ModuleImportPhase::kEvaluation) {
-    module->set_module_namespace(*cell);
+    module->set_module_namespace(*cell, kReleaseStore);
   } else {
-    module->set_deferred_module_namespace(*cell);
+    module->set_deferred_module_namespace(*cell, kReleaseStore);
   }
   return cell;
 }
@@ -581,7 +577,10 @@ DirectHandle<JSModuleNamespace> Module::GetModuleNamespace(
           ? isolate->factory()->NewJSModuleNamespace()
           : isolate->factory()->NewJSDeferredModuleNamespace();
   ns->set_module(*module);
-  ns_cell->set_value(*ns);
+  // This finalizes the exports (see ExportsFinalized): the star exports were
+  // fetched above, and the release store publishes the table to background
+  // compiler threads.
+  ns_cell->set_value(*ns, kReleaseStore);
 
   // Create the properties in the namespace object. Transition the object
   // to dictionary mode so that property addition is faster.
@@ -617,7 +616,7 @@ DirectHandle<JSModuleNamespace> Module::GetModuleNamespace(
 
   DirectHandle<PrototypeInfo> proto_info =
       Map::GetOrCreatePrototypeInfo(ns, isolate);
-  proto_info->set_module_namespace(*ns);
+  proto_info->set_module_namespace(*ns, kReleaseStore);
   return ns;
 }
 
@@ -674,53 +673,67 @@ void JSModuleNamespace::MaybeCountMissingDefaultWithStarExport(
       v8::Isolate::kModuleNamespaceMissingDefaultWithStarExport);
 }
 
-Maybe<PropertyAttributes> JSModuleNamespace::GetPropertyAttributes(
-    LookupIterator* it) {
-  DirectHandle<JSModuleNamespace> object = it->GetHolder<JSModuleNamespace>();
-  DirectHandle<String> name = Cast<String>(it->GetName());
-  DCHECK(it->state() == LookupIterator::ACCESSOR ||
-         it->state() == LookupIterator::MODULE_NAMESPACE);
+namespace {
 
+// https://tc39.es/proposal-defer-import-eval/#sec-IsSymbolLikeNamespaceKey
+bool IsSymbolLikeNamespaceKey(Isolate* isolate, Tagged<JSModuleNamespace> ns,
+                              Tagged<Name> name) {
+  if (IsSymbol(name)) return true;
+  return IsJSDeferredModuleNamespace(ns) &&
+         name == ReadOnlyRoots(isolate).then_string();
+}
+
+}  // namespace
+
+// static
+ExceptionStatus JSModuleNamespace::CheckGetOwnProperty(LookupIterator* it) {
+  DCHECK_EQ(it->state(), LookupIterator::MODULE_NAMESPACE);
+  DCHECK(it->IsElement() || !it->name()->IsAnyPrivate());
   Isolate* isolate = it->isolate();
+  DirectHandle<JSModuleNamespace> object = it->GetHolder<JSModuleNamespace>();
+  DCHECK(IsNull(object->map()->prototype()));
 
-  DirectHandle<Object> lookup(object->module()->exports()->Lookup(name),
-                              isolate);
-  if (IsTheHole(*lookup)) return Just(ABSENT);
-
-  DirectHandle<Object> value(Cast<Cell>(lookup)->value(), isolate);
-  if (IsTdzHole(*value)) {
-    isolate->Throw(*isolate->factory()->NewReferenceError(
-        MessageTemplate::kNotDefined, name));
-    return Nothing<PropertyAttributes>();
+  DirectHandle<Name> name = it->GetName();
+  if (IsSymbolLikeNamespaceKey(isolate, *object, *name)) {
+    return ExceptionStatus::kSuccess;
+  }
+  if (IsJSDeferredModuleNamespace(*object) &&
+      !object->module()->IsSCCEvaluatedSuccessfully()) {
+    MAYBE_RETURN(JSDeferredModuleNamespace::EvaluateModuleSync(
+                     isolate, Cast<JSDeferredModuleNamespace>(object)),
+                 ExceptionStatus::kException);
   }
 
-  if (IsJSDeferredModuleNamespace(*object)) [[unlikely]] {
-    return Just(DONT_DELETE);
-  } else {
-    return Just(it->property_attributes());
+  // Throw ReferenceError if the export is uninitialized (TDZ).
+  if (object->GetExport(isolate, Cast<String>(name)).is_null()) {
+    return ExceptionStatus::kException;
   }
+  return ExceptionStatus::kSuccess;
 }
 
 // https://tc39.es/proposal-defer-import-eval/#sec-GetModuleExportsList
-void JSDeferredModuleNamespace::EvaluateModuleSync(
+Maybe<void> JSDeferredModuleNamespace::EvaluateModuleSync(
     Isolate* isolate, DirectHandle<JSDeferredModuleNamespace> holder) {
-  // Callers check isolate->has_exception().
-  USE(Module::EvaluateModuleSync(isolate, handle(holder->module(), isolate)));
+  if (!Module::EvaluateModuleSync(isolate, handle(holder->module(), isolate))) {
+    DCHECK(isolate->has_exception());
+    return Nothing<void>();
+  }
+  return JustVoid();
 }
 
 bool JSDeferredModuleNamespace::TriggersEvaluation(LookupIterator* it) {
   DirectHandle<JSModuleNamespace> ns = it->GetHolder<JSModuleNamespace>();
-  if (IsJSDeferredModuleNamespace(*ns)) {
-    Isolate* isolate = it->isolate();
-    DirectHandle<Name> name = it->GetName();
-    // https://tc39.es/proposal-defer-import-eval/#sec-IsSymbolLikeNamespaceKey
-    if (*name == ReadOnlyRoots(isolate).then_string() || IsSymbol(*name)) {
-      return false;
-    }
-    return ns->module()->status() != Module::kEvaluated;
+  if (!IsJSDeferredModuleNamespace(*ns)) return false;
+  Isolate* isolate = it->isolate();
+  DirectHandle<Name> name = it->GetName();
+  if (IsSymbolLikeNamespaceKey(isolate, *ns, *name)) {
+    return false;
   }
-
-  return false;
+  // Evaluation can only be skipped once the module's whole strongly
+  // connected component evaluated successfully. Until then
+  // EvaluateModuleSync has to run, as it throws if the cycle root of an
+  // already evaluated module is still evaluating asynchronously or failed.
+  return !ns->module()->IsSCCEvaluatedSuccessfully();
 }
 
 // ES
@@ -764,6 +777,31 @@ Maybe<bool> JSModuleNamespace::DefineOwnProperty(
   return Just(true);
 }
 
+bool Module::IsSCCEvaluatedSuccessfully() const {
+  DisallowGarbageCollection no_gc;
+  if (status(kRelaxedLoad) != kEvaluated) return false;
+  // A synthetic module has no dependencies, so it is its own cycle root.
+  Tagged<SourceTextModule> source_text_module;
+  if (!TryCast(Tagged<Module>(this), &source_text_module)) return true;
+  // On the main thread an evaluated module always has a cycle root. A
+  // background thread can still observe the hole here, as the relaxed status
+  // load above is not ordered with the store to the cycle root.
+  Tagged<SourceTextModule> cycle_root;
+  if (!TryCast(source_text_module->cycle_root(kAcquireLoad), &cycle_root)) {
+    return false;
+  }
+  return cycle_root->status(kRelaxedLoad) == kEvaluated;
+}
+
+Module::Status Module::GetCycleRootStatus() const {
+  DisallowGarbageCollection no_gc;
+  Tagged<SourceTextModule> source_text_module;
+  if (!TryCast(Tagged<Module>(this), &source_text_module)) return status();
+  Tagged<SourceTextModule> cycle_root;
+  if (!TryCast(source_text_module->cycle_root(), &cycle_root)) return status();
+  return cycle_root->status();
+}
+
 bool Module::IsGraphAsync(Isolate* isolate) const {
   DisallowGarbageCollection no_gc;
 
@@ -787,7 +825,7 @@ bool Module::IsGraphAsync(Isolate* isolate) const {
 
     if (current->has_toplevel_await()) return true;
     Tagged<FixedArray> requested_modules = current->requested_modules();
-    const uint32_t requested_modules_len = requested_modules->ulength().value();
+    const uint32_t requested_modules_len = requested_modules->length().value();
     for (uint32_t i = 0; i < requested_modules_len; ++i) {
       Tagged<Object> raw_descendant = requested_modules->get(i);
       // The current module must have been linked as the root has been linked.
@@ -806,6 +844,137 @@ bool Module::IsGraphAsync(Isolate* isolate) const {
   } while (!worklist.empty());
 
   return false;
+}
+
+// https://tc39.es/proposal-defer-import-eval/#sec-ReadyForSyncExecution
+bool Module::ReadyForSyncExecution(Isolate* isolate) const {
+  DisallowGarbageCollection no_gc;
+
+  // What a single module, looked at on its own, means for the result:
+  // either it decides it, or the module is a linked SourceTextModule without
+  // top-level await whose requested modules still have to be checked.
+  enum class Readiness { kReady, kNotReady, kCheckRequestedModules };
+  auto readiness = [](Tagged<Module> module) -> Readiness {
+    Tagged<SourceTextModule> source_text_module;
+    if (!TryCast(module, &source_text_module)) {
+      // A synthetic module has no requested modules.
+      return MatchState(
+          module,
+          [](Tagged<InState<Module, kLinked, kEvaluated, kEvaluatedError>>) {
+            return Readiness::kReady;
+          },
+          [](Tagged<InState<Module, kEvaluating>>) {
+            return Readiness::kNotReady;
+          });
+    }
+
+    return MatchState(
+        source_text_module,
+        [](Tagged<SourceTextModule::InState<kLinked>> m) {
+          return m->has_toplevel_await() ? Readiness::kNotReady
+                                         : Readiness::kCheckRequestedModules;
+        },
+        [](Tagged<SourceTextModule::InState<kEvaluating>>) {
+          return Readiness::kNotReady;
+        },
+        [](Tagged<SourceTextModule::InState<kEvaluatingAsync, kEvaluated>> m) {
+          // IsModuleSCCEvaluated(module) comes first, as the module's own
+          // status does not tell whether its cycle finished, either way:
+          // - With top-level await in a cycle, a module is already kEvaluated
+          //   while its cycle root is still kEvaluatingAsync. Not ready.
+          // - When a top-level await module in a cycle rejects, the rejection
+          //   only reaches its [[AsyncParentModules]], up to the cycle root.
+          //   Another module of the cycle that is still awaiting stays
+          //   kEvaluatingAsync, while its cycle root is kEvaluatedError.
+          //   Ready: evaluating it rethrows the cycle's error, as Evaluate()
+          //   uses the cycle root's capability.
+          const Status cycle_root_status = m->GetCycleRoot()->status();
+          if (cycle_root_status == kEvaluated ||
+              cycle_root_status == kEvaluatedError) {
+            return Readiness::kReady;
+          }
+          DCHECK_EQ(cycle_root_status, kEvaluatingAsync);
+          return Readiness::kNotReady;
+        },
+        [](Tagged<SourceTextModule::InState<kEvaluatedError>>) {
+          return Readiness::kReady;
+        });
+  };
+
+  // Decide the common cases without allocating.
+  Tagged<Module> root(this);
+  switch (readiness(root)) {
+    case Readiness::kReady:
+      return true;
+    case Readiness::kNotReady:
+      return false;
+    case Readiness::kCheckRequestedModules:
+      break;
+  }
+  Tagged<SourceTextModule> root_source_text_module =
+      Cast<SourceTextModule>(root);
+  if (root_source_text_module->requested_modules()->length().value() == 0) {
+    return true;
+  }
+
+  // The spec defines ReadyForSyncExecution recursively. Walk the graph with
+  // an explicit worklist instead, as its depth is not bounded by anything
+  // that would also bound the native stack: a graph linked bottom-up, one
+  // module at a time, is linked at a constant recursion depth. The result
+  // does not depend on the visiting order.
+  //
+  // Only linked SourceTextModules with requested modules go in the worklist,
+  // and so in the visited set: any other module decides its part of the
+  // result on its own, and checking it again is cheap.
+  Zone zone(isolate->allocator(), ZONE_NAME);
+  const size_t bucket_count = 2;
+  ZoneUnorderedSet<Tagged<SourceTextModule>, Module::Hash> visited(
+      &zone, bucket_count);
+  ZoneVector<Tagged<SourceTextModule>> worklist(&zone);
+  visited.insert(root_source_text_module);
+  worklist.push_back(root_source_text_module);
+
+  do {
+    Tagged<SourceTextModule> current = worklist.back();
+    worklist.pop_back();
+    DCHECK_EQ(current->status(), kLinked);
+
+    Tagged<FixedArray> requested_modules = current->requested_modules();
+    const uint32_t requested_modules_len = requested_modules->length().value();
+    for (uint32_t i = 0; i < requested_modules_len; ++i) {
+      Tagged<Object> raw_requested = requested_modules->get(i);
+      Tagged<Module> requested_module;
+      if (!TryCast(raw_requested, &requested_module)) {
+        // A source phase import stores a JSReceiver and does not evaluate
+        // anything.
+        DCHECK_EQ(
+            Cast<ModuleRequest>(current->info()->module_requests()->get(i))
+                ->phase(),
+            ModuleImportPhase::kSource);
+        CHECK(IsJSReceiver(raw_requested));
+        continue;
+      }
+      switch (readiness(requested_module)) {
+        case Readiness::kReady:
+          break;
+        case Readiness::kNotReady:
+          return false;
+        case Readiness::kCheckRequestedModules: {
+          Tagged<SourceTextModule> requested_source_text_module =
+              Cast<SourceTextModule>(requested_module);
+          if (requested_source_text_module->requested_modules()
+                      ->length()
+                      .value() > 0 &&
+              visited.insert(requested_source_text_module).second) {
+            worklist.push_back(requested_source_text_module);
+          }
+          break;
+        }
+      }
+    }
+  } while (!worklist.empty());
+
+  return true;
 }
 
 }  // namespace internal

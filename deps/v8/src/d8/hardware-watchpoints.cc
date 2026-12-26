@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 
 #include <atomic>
+#include <iterator>
 #include <vector>
 
 #include "src/api/api-inl.h"
@@ -75,6 +76,8 @@ struct HardwareWatchpointSupport {
     std::atomic<int> initialization_step{0};
   }* shared = nullptr;
 } g_support;
+
+thread_local bool is_main_thread = false;
 
 // Print trace output if `--trace-in-sandbox-manipulation-via-watchpoints` was
 // specified.
@@ -158,13 +161,20 @@ uint64_t MutateValue(uint64_t val, int width) {
 void MutateRegister(reg_value_type* reg_ptr,
                     const MemoryAccessInformation& access_info) {
   uint64_t read_value = static_cast<uint64_t>(*reg_ptr);
+  // For kNoExtend (e.g. 8-bit mulb/divb writing 16-bit AX), mutate the full
+  // destination width; for sign/zero-extending moves, mutate only the narrow
+  // source access width before extending.
+  int mutate_width =
+      (access_info.extension == MemoryAccessInformation::kNoExtend)
+          ? access_info.dest_width
+          : access_info.access_width;
   // This function only handles general-purpose registers, which are at most 8
   // bytes on x64. Wider vector registers are handled in a separate code path.
-  CHECK_LE(access_info.access_width, 8);
+  CHECK_LE(mutate_width, 8);
 
-  uint64_t mutated_val = MutateValue(read_value, access_info.access_width);
+  uint64_t mutated_val = MutateValue(read_value, mutate_width);
 
-  int bit_width = access_info.access_width * 8;
+  int bit_width = mutate_width * 8;
   uint64_t mask =
       (bit_width == 64) ? ~uint64_t{0} : ((uint64_t{1} << bit_width) - 1);
   uint64_t mutated_bits = mutated_val & mask;
@@ -258,7 +268,7 @@ void DisassemblePreviousInstruction(struct user_regs_struct& regs,
   // words.
   uint8_t bytes_around_rip[40];             // Five whole words.
   size_t rip_offset = 16 + (regs.rip & 7);  // Somewhere in [16, 23].
-  for (size_t offset = 0; offset < arraysize(bytes_around_rip);
+  for (size_t offset = 0; offset < std::size(bytes_around_rip);
        offset += i::kSystemPointerSize) {
     errno = 0;
     uint64_t data = ptrace(PTRACE_PEEKTEXT, g_support.d8_pid,
@@ -463,6 +473,9 @@ void MutateReadValue(struct user_regs_struct& regs,
 
   CHECK_NOT_NULL(access_info.result_reg);
   MutateRegister(access_info.result_reg, access_info);
+  if (access_info.result_reg2 != nullptr) {
+    MutateRegister(access_info.result_reg2, access_info);
+  }
 
   CHECK_EQ(0, ptrace(PTRACE_SETREGS, g_support.d8_pid, /* unused addr = */ 0,
                      &regs));
@@ -713,6 +726,17 @@ HowToContinueAfterWatchpoint WaitForD8ToStopThenReact() {
   }
 }
 
+bool IsWatchedObject(i::Tagged<i::HeapObject> object) {
+  // Only the main thread can register watched objects, and fast JSArray backing
+  // stores are isolate-local. Skip reading the unsynchronized `kept_alive`
+  // vector on non-main threads (e.g. Worker or `--isolate` threads).
+  if (!is_main_thread) return false;
+  for (const v8::Global<v8::Value>& handle : g_support.kept_alive) {
+    if (*Utils::OpenPersistent(handle) == object) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 void SetupForHardwareWatchpoints(bool enable_tracing) {
@@ -760,6 +784,11 @@ void SetupForHardwareWatchpoints(bool enable_tracing) {
       YIELD_PROCESSOR;
     }
     TRACE("[d8] debugger is attached; continuing d8 execution.\n");
+    is_main_thread = true;
+    // Register once before any worker or `--isolate` threads exist so
+    // `SandboxTesting::is_watched_object_callback_` is never mutated
+    // concurrently.
+    i::SandboxTesting::SetIsWatchedObjectCallback(&IsWatchedObject);
     // Continue standard d8 execution.
     return;
   }
@@ -817,8 +846,11 @@ void SetupForHardwareWatchpoints(bool enable_tracing) {
   UNREACHABLE();
 }
 
-// Called from d8 on exit to reset all watchpoints.
+// Called from d8 to reset all watchpoints (e.g. after script execution or on
+// exit).
 void ResetAllHardwareWatchpoints() {
+  if (!is_main_thread) return;
+
   WatchpointInfo* watchpoints = g_support.shared->watchpoints;
   bool has_hardware_watchpoint = false;
   for (int i = 0; i < kNumWatchpoints; ++i) {
@@ -874,6 +906,12 @@ bool ValidateWatchedObject(v8::Isolate* isolate, v8::Local<v8::Value> value,
 void SetHardwareWatchpointCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   Isolate* isolate = info.GetIsolate();
+  if (!is_main_thread) {
+    ThrowTypeError(isolate,
+                   "Hardware watchpoints are only supported on the main "
+                   "thread");
+    return;
+  }
   Local<v8::Context> context = isolate->GetCurrentContext();
 
   if (info.Length() < 2) {
@@ -923,7 +961,7 @@ void SetHardwareWatchpointCallback(
       instance_type = object->map()->instance_type();
     }
     if (std::optional<int> offset_from_name = i::SandboxTesting::GetFieldOffset(
-            isolate, instance_type, **field_name)) {
+            isolate, instance_type, field_name->as_view())) {
       offset = offset_from_name.value();
     } else {
       DCHECK(isolate->HasPendingException());

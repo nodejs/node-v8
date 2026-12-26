@@ -37,8 +37,6 @@ namespace v8 {
 namespace internal {
 namespace compiler {
 
-const RegisterConfiguration* (*GetRegConfig)() = RegisterConfiguration::Default;
-
 FlagsCondition CommuteFlagsCondition(FlagsCondition condition) {
   switch (condition) {
     case kSignedLessThan:
@@ -100,8 +98,8 @@ bool InstructionOperand::InterferesWithSlow(
     MachineRepresentation other_rep = other_loc.representation();
     if (rep == other_rep) return EqualsCanonicalized(other);
     // FP register-register interference.
-    return GetRegConfig()->AreAliases(rep, loc.register_code(), other_rep,
-                                      other_loc.register_code());
+    return RegisterConfiguration::AreAliases(
+        rep, loc.register_code(), other_rep, other_loc.register_code());
   }
   if (IsAnyStackSlot() && other.IsAnyStackSlot()) {
     // Complex multi-slot operand interference:
@@ -194,8 +192,6 @@ std::ostream& operator<<(std::ostream& os, const InstructionOperand& op) {
       }
       UNREACHABLE();
     }
-    case InstructionOperand::PENDING:
-      return os << "[pending: " << PendingOperand::cast(op).next() << "]";
     case InstructionOperand::ALLOCATED: {
       LocationOperand allocated = LocationOperand::cast(op);
       if (op.IsStackSlot()) {
@@ -350,6 +346,15 @@ bool ParallelMove::Equals(const ParallelMove& that) const {
   return true;
 }
 
+size_t ParallelMove::hash_value() const {
+  base::Hasher hasher;
+  hasher.Add(size());
+  for (const MoveOperands* move : *this) {
+    hasher.Add(*move);
+  }
+  return hasher.hash();
+}
+
 void ParallelMove::Eliminate() {
   for (MoveOperands* move : *this) {
     move->Eliminate();
@@ -360,13 +365,10 @@ Instruction::Instruction(InstructionCode opcode)
     : opcode_(opcode),
       bit_field_(OutputCountField::encode(0) | InputCountField::encode(0) |
                  TempCountField::encode(0) | IsCallField::encode(false)),
-      reference_map_(nullptr),
+      tagged_slots_(nullptr),
       block_(nullptr) {
   parallel_moves_[0] = nullptr;
   parallel_moves_[1] = nullptr;
-
-  // PendingOperands are required to be 8 byte aligned.
-  static_assert(offsetof(Instruction, operands_) % 8 == 0);
 }
 
 Instruction::Instruction(InstructionCode opcode, size_t output_count,
@@ -378,7 +380,7 @@ Instruction::Instruction(InstructionCode opcode, size_t output_count,
                  InputCountField::encode(input_count) |
                  TempCountField::encode(temp_count) |
                  IsCallField::encode(false)),
-      reference_map_(nullptr),
+      tagged_slots_(nullptr),
       block_(nullptr) {
   parallel_moves_[0] = nullptr;
   parallel_moves_[1] = nullptr;
@@ -417,23 +419,6 @@ std::ostream& operator<<(std::ostream& os, const ParallelMove& pm) {
     delimiter = "; ";
   }
   return os;
-}
-
-void ReferenceMap::RecordReference(const AllocatedOperand& op) {
-  // Do not record arguments as pointers.
-  if (op.IsStackSlot() && LocationOperand::cast(op).index() < 0) return;
-  DCHECK(!op.IsFPRegister() && !op.IsFPStackSlot());
-  reference_operands_.push_back(op);
-}
-
-std::ostream& operator<<(std::ostream& os, const ReferenceMap& pm) {
-  os << "{";
-  const char* separator = "";
-  for (const InstructionOperand& op : pm.reference_operands_) {
-    os << separator << op;
-    separator = ";";
-  }
-  return os << "}";
 }
 
 std::ostream& operator<<(std::ostream& os, const ArchOpcode& ao) {
@@ -666,15 +651,6 @@ InstructionBlock::InstructionBlock(Zone* zone, RpoNumber rpo_number,
       must_construct_frame_(false),
       must_deconstruct_frame_(false),
       omitted_by_jump_threading_(false) {}
-
-size_t InstructionBlock::PredecessorIndexOf(RpoNumber rpo_number) const {
-  size_t j = 0;
-  for (InstructionBlock::Predecessors::const_iterator i = predecessors_.begin();
-       i != predecessors_.end(); ++i, ++j) {
-    if (*i == rpo_number) break;
-  }
-  return j;
-}
 
 static RpoNumber GetRpo(const BasicBlock* block) {
   if (block == nullptr) return RpoNumber::Invalid();
@@ -984,7 +960,6 @@ InstructionSequence::InstructionSequence(Isolate* isolate,
       instruction_permutation_(zone()),
 #endif
       next_virtual_register_(0),
-      reference_maps_(zone()),
       representations_(zone()),
       representation_mask_(0),
       deoptimization_entries_(zone()),
@@ -1029,13 +1004,6 @@ int InstructionSequence::AddInstruction(Instruction* instr) {
   int index = static_cast<int>(instructions_.size());
   instr->set_block(current_block_);
   instructions_.push_back(instr);
-  if (instr->NeedsReferenceMap()) {
-    DCHECK_NULL(instr->reference_map());
-    ReferenceMap* reference_map = zone()->New<ReferenceMap>(zone());
-    reference_map->set_instruction_position(index);
-    instr->set_reference_map(reference_map);
-    reference_maps_.push_back(reference_map);
-  }
   return index;
 }
 
@@ -1044,7 +1012,7 @@ static MachineRepresentation FilterRepresentation(MachineRepresentation rep) {
     case MachineRepresentation::kBit:
     case MachineRepresentation::kWord8:
     case MachineRepresentation::kWord16:
-      return InstructionSequence::DefaultRepresentation();
+      return MachineRepresentation::kWord32;
     case MachineRepresentation::kFloat16:
       return MachineRepresentation::kFloat32;
     case MachineRepresentation::kWord32:
@@ -1139,21 +1107,6 @@ void InstructionSequence::PrintBlock(int block_id) const {
   const InstructionBlock* block = InstructionBlockAt(rpo);
   CHECK(block->rpo_number() == rpo);
   StdoutStream{} << PrintableInstructionBlock{block, this} << std::endl;
-}
-
-const RegisterConfiguration*
-    InstructionSequence::registerConfigurationForTesting_ = nullptr;
-
-const RegisterConfiguration*
-InstructionSequence::RegisterConfigurationForTesting() {
-  DCHECK_NOT_NULL(registerConfigurationForTesting_);
-  return registerConfigurationForTesting_;
-}
-
-void InstructionSequence::SetRegisterConfigurationForTesting(
-    const RegisterConfiguration* regConfig) {
-  registerConfigurationForTesting_ = regConfig;
-  GetRegConfig = InstructionSequence::RegisterConfigurationForTesting;
 }
 
 namespace {

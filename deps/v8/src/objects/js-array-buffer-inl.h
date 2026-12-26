@@ -8,6 +8,9 @@
 #include "src/objects/js-array-buffer.h"
 // Include the non-inl header before the rest of the headers.
 
+#include <atomic>
+
+#include "src/base/memory.h"
 #include "src/heap/heap-write-barrier-inl.h"
 #include "src/heap/heap.h"
 #include "src/heap/local-heap.h"
@@ -133,8 +136,7 @@ ArrayBufferExtension* JSArrayBuffer::extension() const {
 #endif  // V8_COMPRESS_POINTERS
 }
 
-template <typename IsolateT>
-void JSArrayBuffer::set_extension(IsolateT* isolate,
+void JSArrayBuffer::set_extension(Isolate* isolate,
                                   ArrayBufferExtension* extension) {
   DCHECK_NOT_NULL(extension);
 #if V8_COMPRESS_POINTERS
@@ -503,6 +505,18 @@ void JSTypedArray::SetOffHeapDataPtr(Isolate* isolate, void* base,
   DCHECK_EQ(address, reinterpret_cast<Address>(DataPtr()));
 }
 
+void JSTypedArray::SetOnHeapDataPtr(Isolate* isolate, Tagged<ByteArray> base,
+                                    Address offset) {
+  Address compensated_offset =
+      OFFSET_OF_DATA_START(ByteArray) - kHeapObjectTag + offset +
+      ExternalPointerCompensationForOnHeapArray(isolate);
+  set_external_pointer(isolate, compensated_offset);
+  set_base_pointer(base, kReleaseStore);
+  DCHECK_EQ(base.ptr() - kHeapObjectTag + OFFSET_OF_DATA_START(ByteArray) +
+                offset,
+            reinterpret_cast<Address>(DataPtr()));
+}
+
 bool JSTypedArray::is_on_heap() const {
   // Keep synced with `is_on_heap(AcquireLoadTag)`.
   DisallowGarbageCollection no_gc;
@@ -558,6 +572,45 @@ MaybeDirectHandle<JSTypedArray> JSTypedArray::Validate(
   // spec describes to return `buffer`, but it may disrupt current
   // implementations, and it's much useful to return array for now.
   return array;
+}
+
+// static
+template <typename ElementType>
+ElementType JSTypedArray::ReadElement(const ElementType* data_ptr,
+                                      SharedFlag is_shared) {
+  // TODO(ishell, v8:8875): Independent of pointer compression, 8-byte size
+  // fields (external pointers, doubles and BigInt data) are not always
+  // 8-byte aligned.
+  if (V8_LIKELY(!is_shared)) {
+    return base::ReadUnalignedValue<ElementType>(
+        reinterpret_cast<Address>(data_ptr));
+  }
+
+  // The JavaScript memory model allows for racy reads and writes to a
+  // SharedArrayBuffer's backing store. Using atomics is not strictly required
+  // for JavaScript, but avoids undefined behavior in C++ and is unlikely to
+  // introduce noticeable overhead.
+  if (V8_LIKELY(IsAligned(reinterpret_cast<uintptr_t>(data_ptr),
+                          alignof(std::atomic<ElementType>)))) {
+    static_assert(sizeof(std::atomic<ElementType>) == sizeof(ElementType));
+    // Note: acquire semantics are not needed here, but clang seems to merge
+    // this atomic load with the non-atomic load above if we use relaxed
+    // semantics. This will result in TSan failures.
+    return reinterpret_cast<const std::atomic<ElementType>*>(data_ptr)->load(
+        std::memory_order_acquire);
+  }
+
+  // Byte-wise atomic fallback for unaligned pointers.
+  static_assert(alignof(std::atomic<uint8_t>) == 1);
+  static_assert(sizeof(std::atomic<uint8_t>) == 1);
+  uint8_t bytes[sizeof(ElementType)];
+  for (size_t i = 0; i < sizeof(ElementType); ++i) {
+    bytes[i] = reinterpret_cast<const std::atomic<uint8_t>*>(data_ptr)[i].load(
+        std::memory_order_relaxed);
+  }
+  ElementType result;
+  memcpy(&result, bytes, sizeof(result));
+  return result;
 }
 
 //
@@ -619,28 +672,17 @@ void ArrayBufferExtension::Mark() {
 void ArrayBufferExtension::YoungMark() {
   SBXCHECK_EQ(ArrayBufferExtension::Age::kYoung, age());
   GcState old_state = set_young_gc_state(GcState::Copied);
-  if (v8_flags.minor_ms) {
-    SBXCHECK_NE(old_state, GcState::Promoted);
-  } else {
-    SBXCHECK_EQ(old_state, GcState::Dead);
-  }
+  SBXCHECK_EQ(old_state, GcState::Dead);
   // Safe since minor and major GCs are not interleaved.
   Mark();
 }
 
 void ArrayBufferExtension::YoungMarkPromoted() {
-  // When iterating promoted pages the extension object is already set as
-  // being promoted which happens before the page iteration. This may even run
-  // racefully between AB sweeping and page iteration.
   GcState old_state = set_young_gc_state(GcState::Promoted);
-  if (v8_flags.minor_ms) {
-    SBXCHECK_NE(old_state, GcState::Promoted);
-  } else {
-    SBXCHECK_EQ(ArrayBufferExtension::Age::kYoung, age());
-    SBXCHECK_EQ(old_state, GcState::Dead);
-    // Safe since minor and major GCs are not interleaved.
-    Mark();
-  }
+  SBXCHECK_EQ(ArrayBufferExtension::Age::kYoung, age());
+  SBXCHECK_EQ(old_state, GcState::Dead);
+  // Safe since minor and major GCs are not interleaved.
+  Mark();
 }
 
 }  // namespace internal

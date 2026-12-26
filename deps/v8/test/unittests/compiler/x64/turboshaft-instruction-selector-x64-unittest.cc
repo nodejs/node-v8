@@ -112,6 +112,35 @@ TEST_F(TurboshaftInstructionSelectorTest, SelectWord64) {
   }
 }
 
+#ifdef V8_ENABLE_APX_F
+TEST_F(TurboshaftInstructionSelectorTest, SelectFloat64EqualApxCmovcc) {
+  FlagScope<bool> apx_cmovcc(&v8_flags.enable_apx_f_cmovcc, true);
+  bool apx_was_supported = CpuFeatures::IsSupported(APX_F);
+  CpuFeatures::SetSupported(APX_F);
+
+  for (MachineType type : {MachineType::Int32(), MachineType::Int64()}) {
+    StreamBuilder m(this, type, MachineType::Float64(), MachineType::Float64(),
+                    type, type);
+    OpIndex cond = m.Float64Equal(m.Parameter(0), m.Parameter(1));
+    if (type == MachineType::Int32()) {
+      m.Return(m.Word32CMove(cond, m.Parameter(2), m.Parameter(3)));
+    } else {
+      m.Return(m.Word64CMove(cond, m.Parameter(2), m.Parameter(3)));
+    }
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kFlags_select, s[0]->flags_mode());
+    EXPECT_EQ(kUnorderedNotEqual, s[0]->flags_condition());
+    ASSERT_EQ(4U, s[0]->InputCount());
+    // The second cfcmov reads the moved value after the first one has written
+    // the output, so the moved value must not share the output register.
+    EXPECT_FALSE(s.IsUsedAtStart(s[0]->InputAt(3)));
+  }
+
+  if (!apx_was_supported) CpuFeatures::SetUnsupported(APX_F);
+}
+#endif  // V8_ENABLE_APX_F
+
 namespace {
 struct LoadWithToInt64Extension {
   MachineType type;
@@ -509,6 +538,21 @@ TEST_F(TurboshaftInstructionSelectorTest, Int32AddConstantAsLeaSingle) {
   ASSERT_EQ(2U, s[0]->InputCount());
   EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
   EXPECT_TRUE(s[0]->InputAt(1)->IsImmediate());
+}
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       Int32AddTruncatedConstantAndBitcastConstantAsLea) {
+  StreamBuilder m(this, MachineType::Int32());
+  OpIndex const lhs = m.TruncateWord64ToWord32(m.Int64Constant(42));
+  OpIndex const rhs = m.BitcastFloat32ToWord32(m.Float32Constant(1.5f));
+  m.Return(m.Word32Add(lhs, rhs));
+  Stream s = m.Build();
+  ASSERT_EQ(2U, s.size());
+  EXPECT_EQ(kX64Lea32, s[1]->arch_opcode());
+  EXPECT_EQ(kMode_MRI, s[1]->addressing_mode());
+  ASSERT_EQ(2U, s[1]->InputCount());
+  EXPECT_EQ(s.ToVreg(rhs), s.ToVreg(s[1]->InputAt(0)));
+  EXPECT_EQ(42, s.ToInt32(s[1]->InputAt(1)));
 }
 
 TEST_F(TurboshaftInstructionSelectorTest, Int32AddConstantAsAdd) {
@@ -1910,7 +1954,7 @@ TEST_P(TurboshaftInstructionSelectorBranchIfOverflowTest,
   m.Bind(loop_header);
   OpIndex phi = m.PendingLoopPhi(v1, phi_repr);
   OpIndex binop = m.Emit(ovf_binop.op, v1, v2);
-  m.Branch(m.Word32Equal(m.Projection(binop, 1), m.Word32Constant(0)), b1, b2);
+  m.Branch(m.Word32Equal(m.Projection(binop, 1), 0), b1, b2);
   m.Bind(b2);
   m.Goto(loop_header);
   m.Bind(b1);
@@ -1974,6 +2018,98 @@ TEST_F(TurboshaftInstructionSelectorTest,
     EXPECT_TRUE(s.IsSameAsFirst(s[0]->Output()));
     EXPECT_EQ(s.ToVreg(n), s.ToVreg(s[0]->Output()));
   }
+}
+
+TEST_F(TurboshaftInstructionSelectorTest, Word32BitwiseXorWithMinusOne) {
+  StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+  OpIndex const p0 = m.Parameter(0);
+  OpIndex const n = m.Word32BitwiseXor(p0, m.Int32Constant(-1));
+  m.Return(n);
+  Stream s = m.Build();
+  ASSERT_EQ(1U, s.size());
+  EXPECT_EQ(kX64Not32, s[0]->arch_opcode());
+  ASSERT_EQ(1U, s[0]->InputCount());
+  EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+  ASSERT_EQ(1U, s[0]->OutputCount());
+  EXPECT_TRUE(s.IsSameAsFirst(s[0]->Output()));
+  EXPECT_EQ(s.ToVreg(n), s.ToVreg(s[0]->Output()));
+}
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       DeoptimizeAndTrapIfCompareZeroFusion) {
+  // Emits DeoptimizeIf(condition) with {local} in the FrameState.
+  auto BuildDeoptimizeIf = [&](StreamBuilder& m, V<Word32> condition,
+                               OpIndex local) {
+    FrameStateData::Builder builder;
+    builder.AddInput(MachineType::AnyTagged(), m.Parameter(0));  // Closure.
+    builder.AddInput(MachineType::AnyTagged(), m.UndefinedConstant());
+    builder.AddInput(MachineType::Int32(), local);
+    builder.AddUnusedRegister();  // Accumulator.
+    const FrameStateInfo* info = zone()->New<FrameStateInfo>(
+        BytecodeOffset(0), OutputFrameStateCombine::Ignore(),
+        m.GetFrameStateFunctionInfo(0, 1));
+    V<EagerFrameState> frame_state = m.FrameState<EagerFrameState>(
+        builder.Inputs(), builder.inlined(),
+        builder.AllocateFrameStateData(*info, zone()));
+    m.DeoptimizeIf(condition, frame_state, DeoptimizeReason::kUnknown,
+                   FeedbackSource());
+    m.Return(m.Int32Constant(0));
+    return m.Build();
+  };
+
+  // The or sets the flags for the deopt.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::AnyTagged(),
+                    MachineType::Int32(), MachineType::Int32());
+    V<Word32> result = m.Word32BitwiseOr(m.Parameter(1), m.Parameter(2));
+    Stream s = BuildDeoptimizeIf(m, result, m.Parameter(1));
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kX64Or32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_deoptimize, s[0]->flags_mode());
+    EXPECT_EQ(kNotEqual, s[0]->flags_condition());
+  }
+
+  // No fusion if the FrameState reads the result.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::AnyTagged(),
+                    MachineType::Int32(), MachineType::Int32());
+    V<Word32> result = m.Word32BitwiseOr(m.Parameter(1), m.Parameter(2));
+    Stream s = BuildDeoptimizeIf(m, result, result);
+    ASSERT_EQ(2U, s.size());
+    EXPECT_EQ(kX64Or32, s[0]->arch_opcode());
+    EXPECT_EQ(kX64Cmp32, s[1]->arch_opcode());
+  }
+
+  // A load is not folded into the fused or across a store.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::AnyTagged(),
+                    MachineType::Pointer(), MachineType::Int32());
+    V<Word32> load = m.Load(MachineType::Int32(), m.Parameter(1));
+    V<Word32> result = m.Word32BitwiseOr(m.Parameter(2), load);
+    m.Store(MachineRepresentation::kWord32, m.Parameter(1), m.IntPtrConstant(0),
+            m.Parameter(2), WriteBarrierKind::kNoWriteBarrier);
+    Stream s = BuildDeoptimizeIf(m, result, m.Parameter(2));
+    ASSERT_EQ(3U, s.size());
+    EXPECT_EQ(kX64Or32, s[2]->arch_opcode());
+    EXPECT_EQ(kFlags_deoptimize, s[2]->flags_mode());
+    EXPECT_EQ(kMode_None, s[2]->addressing_mode());
+  }
+
+#if V8_ENABLE_WEBASSEMBLY
+  // The or sets the flags for the trap.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32(),
+                    MachineType::Int32());
+    V<Word32> result = m.Word32BitwiseOr(m.Parameter(0), m.Parameter(1));
+    m.TrapIf(result, TrapId::kTrapMemOutOfBounds);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kX64Or32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kNotEqual, s[0]->flags_condition());
+  }
+#endif  // V8_ENABLE_WEBASSEMBLY
 }
 
 TEST_F(TurboshaftInstructionSelectorTest, Word32BitwiseAndWith0xFF) {
@@ -2666,7 +2802,7 @@ TEST_F(TurboshaftInstructionSelectorTest, CcmpBranchCascadeIneligible) {
     Block *t = m.NewBlock(), *b = m.NewBlock(), *f = m.NewBlock();
     m.Branch(m.Word32Equal(x, m.Int32Constant(1)), t, b);
     m.Bind(b);
-    m.Store(MachineRepresentation::kWord32, mem, m.Int32Constant(0), x,
+    m.Store(MachineRepresentation::kWord32, mem, m.IntPtrConstant(0), x,
             WriteBarrierKind::kNoWriteBarrier);
     m.Branch(m.Word32Equal(x, m.Int32Constant(2)), t, f);
     m.Bind(t);
@@ -3059,10 +3195,10 @@ INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
 TEST_F(TurboshaftInstructionSelectorTest,
        F64x2PromoteLowF32x4WithS128Load64Zero) {
   StreamBuilder m(this, MachineType::Simd128(), MachineType::Int64());
-  V<Simd128> const load = m.Simd128LoadTransform(
-      m.Parameter(0), m.Int64Constant(2),
-      Simd128LoadTransformOp::LoadKind::RawAligned().Trapping(),
-      Simd128LoadTransformOp::TransformKind::k64Zero, 0);
+  V<Simd128> const load =
+      m.Simd128LoadTransform(m.Parameter(0), m.Int64Constant(2),
+                             Simd128LoadTransformOp::LoadKind::Trapping(),
+                             Simd128LoadTransformOp::TransformKind::k64Zero, 0);
   V<Simd128> const promote = m.F64x2PromoteLowF32x4(load);
   m.Return(promote);
   Stream s = m.Build();
@@ -3920,6 +4056,107 @@ TEST_F(TurboshaftInstructionSelectorTest, S256SelectAVX10_1) {
 #endif  // V8_ENABLE_SIMD256
 #endif  // V8_ENABLE_AVX10_1
 
+TEST_F(TurboshaftInstructionSelectorTest, SimdBinopStackSlotOperand) {
+  auto check = [&]<typename SimdType>(MachineType machine_type,
+                                      ArchOpcode expected_opcode, bool flipped,
+                                      bool use_avx, auto emit_binop) {
+    // Distinct inputs: RHS may be allocated to a stack slot (with NONE policy
+    // so registers remain preferred) under AVX, or under Legacy SSE when
+    // 16-byte stack alignment is enabled.
+    {
+      StreamBuilder m(this, machine_type, machine_type, machine_type);
+      V<SimdType> lhs = m.Parameter<SimdType>(0);
+      V<SimdType> rhs = m.Parameter<SimdType>(1);
+      m.Return(emit_binop(m, lhs, rhs));
+      Stream s = use_avx ? m.Build(AVX) : m.Build();
+      ASSERT_EQ(1U, s.size());
+      EXPECT_EQ(expected_opcode, s[0]->arch_opcode());
+      ASSERT_EQ(2U, s[0]->InputCount());
+      const auto* output = UnallocatedOperand::cast(s[0]->Output());
+      if (use_avx) {
+        EXPECT_TRUE(output->HasRegisterPolicy());
+      } else {
+        EXPECT_TRUE(output->HasSameAsInputPolicy());
+        EXPECT_EQ(0, output->input_index());
+      }
+      const auto* in0 = UnallocatedOperand::cast(s[0]->InputAt(0));
+      const auto* in1 = UnallocatedOperand::cast(s[0]->InputAt(1));
+      EXPECT_TRUE(in0->HasRegisterPolicy());
+      const bool allow_slot = use_avx || V8_X64_16BYTE_STACK_ALIGNMENT_BOOL;
+      EXPECT_EQ(!allow_slot, in1->HasRegisterPolicy());
+      if (allow_slot) {
+        EXPECT_EQ(UnallocatedOperand::NONE, in1->extended_policy());
+        EXPECT_TRUE(in1->IsUsedAtStart());
+      }
+      EXPECT_EQ(s.ToVreg(flipped ? rhs : lhs), s.ToVreg(in0));
+      EXPECT_EQ(s.ToVreg(flipped ? lhs : rhs), s.ToVreg(in1));
+    }
+    // Repeated input stays in a single register.
+    {
+      StreamBuilder m(this, machine_type, machine_type);
+      V<SimdType> x = m.Parameter<SimdType>(0);
+      m.Return(emit_binop(m, x, x));
+      Stream s = use_avx ? m.Build(AVX) : m.Build();
+      ASSERT_EQ(1U, s.size());
+      EXPECT_EQ(expected_opcode, s[0]->arch_opcode());
+      ASSERT_EQ(2U, s[0]->InputCount());
+      EXPECT_TRUE(
+          UnallocatedOperand::cast(s[0]->InputAt(0))->HasRegisterPolicy());
+      EXPECT_TRUE(
+          UnallocatedOperand::cast(s[0]->InputAt(1))->HasRegisterPolicy());
+      EXPECT_EQ(s.ToVreg(s[0]->InputAt(0)), s.ToVreg(s[0]->InputAt(1)));
+    }
+  };
+
+  const struct {
+    Simd128BinopOp::Kind kind;
+    ArchOpcode expected_opcode;
+    bool flipped;
+  } kSimd128Cases[] = {
+      {Simd128BinopOp::Kind::kI32x4Add, kX64IAdd, false},
+      {Simd128BinopOp::Kind::kF32x4Add, kX64FAdd, false},
+      {Simd128BinopOp::Kind::kS128AndNot, kX64SAndNot, true},
+      {Simd128BinopOp::Kind::kF32x4Pmin, kX64Minps, true},
+      {Simd128BinopOp::Kind::kF32x4RelaxedMin, kX64Minps, false},
+      {Simd128BinopOp::Kind::kI32x4DotI16x8S, kX64I32x4DotI16x8S, false},
+      {Simd128BinopOp::Kind::kI16x8SConvertI32x4, kX64I16x8SConvertI32x4,
+       false},
+  };
+  for (const auto& tc : kSimd128Cases) {
+    for (bool use_avx : {false, true}) {
+      check.operator()<Simd128>(
+          MachineType::Simd128(), tc.expected_opcode, tc.flipped, use_avx,
+          [&](StreamBuilder& m, V<Simd128> lhs, V<Simd128> rhs) {
+            return m.Simd128Binop(lhs, rhs, tc.kind);
+          });
+    }
+  }
+
+#ifdef V8_ENABLE_SIMD256
+  const struct {
+    Simd256BinopOp::Kind kind;
+    ArchOpcode expected_opcode;
+    bool flipped;
+  } kSimd256Cases[] = {
+      {Simd256BinopOp::Kind::kI32x8Add, kX64IAdd, false},
+      {Simd256BinopOp::Kind::kF32x8Add, kX64FAdd, false},
+      {Simd256BinopOp::Kind::kS256AndNot, kX64SAndNot, true},
+      {Simd256BinopOp::Kind::kF32x8Pmin, kX64F32x8Pmin, true},
+      {Simd256BinopOp::Kind::kI32x8DotI16x16S, kX64I32x8DotI16x16S, false},
+      {Simd256BinopOp::Kind::kI16x16SConvertI32x8, kX64I16x16SConvertI32x8,
+       false},
+  };
+  for (const auto& tc : kSimd256Cases) {
+    check.operator()<Simd256>(
+        MachineType::Simd256(), tc.expected_opcode, tc.flipped,
+        /*use_avx=*/true,
+        [&](StreamBuilder& m, V<Simd256> lhs, V<Simd256> rhs) {
+          return m.Simd256Binop(lhs, rhs, tc.kind);
+        });
+  }
+#endif  // V8_ENABLE_SIMD256
+}
+
 TEST_F(TurboshaftInstructionSelectorTest,
        WasmIsolateFieldUsesRootRelativeAddressing) {
   wasm::ValueType kTypes[] = {wasm::kWasmI64};
@@ -3934,16 +4171,159 @@ TEST_F(TurboshaftInstructionSelectorTest,
   EXPECT_EQ(kMode_Root, s[0]->addressing_mode());
 }
 
+#if V8_ENABLE_SANDBOX
+TEST_F(TurboshaftInstructionSelectorTest,
+       WasmTaggedReturnDecompressionAndCallBufferReuse) {
+  // 4 tagged returns (2 in GP registers, 2 in caller frame stack slots).
+  constexpr wasm::ValueType kMultiRetTypes[] = {
+      wasm::kWasmExternRef, wasm::kWasmExternRef, wasm::kWasmExternRef,
+      wasm::kWasmExternRef};
+  wasm::FunctionSig multi_ret_sig(4, 0, kMultiRetTypes);
+  constexpr wasm::ValueType kI32RetTypes[] = {wasm::kWasmI32};
+  wasm::FunctionSig i32_ret_sig(1, 0, kI32RetTypes);
+
+  StreamBuilder m(this, GetWasmCallDescriptor(zone(), &multi_ret_sig));
+  OpIndex instance = m.Parameter(0);
+  OpIndex callee = m.RelocatableWasmBuiltinCallTarget(Builtin::kWasmTrap);
+
+  const TSCallDescriptor* multi_desc =
+      TSCallDescriptor::Create(GetWasmCallDescriptor(zone(), &multi_ret_sig),
+                               CanThrow{true}, LazyDeoptOnThrow{false}, zone());
+  const TSCallDescriptor* i32_desc =
+      TSCallDescriptor::Create(GetWasmCallDescriptor(zone(), &i32_ret_sig),
+                               CanThrow{true}, LazyDeoptOnThrow{false}, zone());
+
+  // Earlier call in the same block returning i32. Because InstructionSelector
+  // visits operations bottom-up, this call is selected *after* `call1`,
+  // ensuring CallBuffer::InitializeFor clears `outputs_to_decompress`.
+  m.Call(callee, {instance}, i32_desc);
+
+  // Later call: mixed Tagged() and Compressed() projections across register
+  // and stack return slots (simulating DecompressionOptimization marking
+  // projections 1 and 3 as Compressed).
+  OpIndex call1 = m.Call(callee, {instance}, multi_desc);
+  OpIndex r0 = m.Projection(call1, 0);
+  OpIndex r1 = m.Projection(call1, 1);
+  OpIndex r2 = m.Projection(call1, 2);
+  OpIndex r3 = m.Projection(call1, 3);
+  m.output_graph().Get(r1).Cast<ProjectionOp>().rep =
+      RegisterRepresentation::Compressed();
+  m.output_graph().Get(r3).Cast<ProjectionOp>().rep =
+      RegisterRepresentation::Compressed();
+
+  m.Return(m.Word32Constant(0), base::VectorOf({r0, r1, r2, r3}));
+  Stream s = m.Build(kAllExceptNopInstructions);
+
+  // Expected order:
+  //   earlier i32 call (kArchCallWasmFunction) -- no stale decompression ops
+  //   call1 (kArchCallWasmFunction)
+  //   r0 decompress (kX64MovqDecompressTagged)
+  //   r1 zero-extend (kX64Movl)
+  //   r2 peek + decompress (kX64Peek, kX64MovqDecompressTagged)
+  //   r3 peek + zero-extend (kX64Peek, kX64Movl)
+  //   return (kArchRet)
+  ASSERT_EQ(9U, s.size());
+  EXPECT_EQ(kArchCallWasmFunction, s[0]->arch_opcode());
+  EXPECT_EQ(kArchCallWasmFunction, s[1]->arch_opcode());
+  EXPECT_EQ(kX64MovqDecompressTagged, s[2]->arch_opcode());
+  EXPECT_EQ(kX64Movl, s[3]->arch_opcode());
+  EXPECT_EQ(kX64Peek, s[4]->arch_opcode());
+  EXPECT_EQ(kX64MovqDecompressTagged, s[5]->arch_opcode());
+  EXPECT_EQ(kX64Peek, s[6]->arch_opcode());
+  EXPECT_EQ(kX64Movl, s[7]->arch_opcode());
+  EXPECT_EQ(kArchRet, s[8]->arch_opcode());
+}
+#endif  // V8_ENABLE_SANDBOX
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       WasmIsolateFieldLoadAndWord64ShiftRight32) {
+  const int32_t field_offset = static_cast<int32_t>(
+      ExternalReference::Create(IsolateFieldId::kNewAllocationInfoTop)
+          .offset_from_root_register());
+  for (int32_t load_offset : {0, 8}) {
+    wasm::ValueType kTypes[] = {wasm::kWasmI64};
+    wasm::FunctionSig sig(1, 0, kTypes);
+    StreamBuilder m(this, GetWasmCallDescriptor(zone(), &sig));
+    V<WordPtr> top_addr = m.IsolateField(IsolateFieldId::kNewAllocationInfoTop);
+    OpIndex const load =
+        m.LoadOffHeap(top_addr, load_offset, MemoryRepresentation::Uint64());
+    m.Return(m.Word64ShiftRightLogical(load, m.Int32Constant(32)));
+    Stream s = m.Build();
+
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kX64Movl, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_Root, s[0]->addressing_mode());
+    ASSERT_EQ(1U, s[0]->InputCount());
+    EXPECT_EQ(field_offset + load_offset + 4, s.ToInt32(s[0]->InputAt(0)));
+  }
+}
+
 #endif  // V8_ENABLE_WEBASSEMBLY
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       LoadFromRootRegisterAndWord64ShiftRight32) {
+  for (int32_t load_offset : {0, 8}) {
+    StreamBuilder m(this, MachineType::Uint64());
+    OpIndex const load =
+        m.Load(m.LoadRootRegister(), LoadOp::Kind::RawAligned(),
+               MemoryRepresentation::Uint64(), load_offset);
+    m.Return(m.Word64ShiftRightLogical(load, m.Int32Constant(32)));
+    Stream s = m.Build();
+
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kX64Movl, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_Root, s[0]->addressing_mode());
+    ASSERT_EQ(1U, s[0]->InputCount());
+    EXPECT_EQ(load_offset + 4, s.ToInt32(s[0]->InputAt(0)));
+  }
+}
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       LoadFromConstantBaseAndWord64ShiftRight32) {
+  const int32_t kBase = 0x1000;
+  for (int32_t load_offset : {0, 8}) {
+    StreamBuilder m(this, MachineType::Uint64(), MachineType::Uint64());
+    OpIndex const index = m.Parameter(0);
+    OpIndex const load =
+        m.Load(m.Int64Constant(kBase), index, LoadOp::Kind::RawAligned(),
+               MemoryRepresentation::Uint64(), load_offset);
+    m.Return(m.Word64ShiftRightLogical(load, m.Int32Constant(32)));
+    Stream s = m.Build();
+
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kX64Movl, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, s[0]->addressing_mode());
+    ASSERT_EQ(2U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(index), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(kBase + load_offset + 4, s.ToInt32(s[0]->InputAt(1)));
+  }
+}
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       LoadAndWord64ShiftRight32WithLargeOffset) {
+  // The offset of the upper half does not fit into an immediate.
+  const int32_t kOffset = std::numeric_limits<int32_t>::max() - 3;
+  StreamBuilder m(this, MachineType::Uint64(), MachineType::Uint64());
+  OpIndex const load = m.Load(m.Parameter(0), LoadOp::Kind::RawAligned(),
+                              MemoryRepresentation::Uint64(), kOffset);
+  m.Return(m.Word64ShiftRightLogical(load, m.Int32Constant(32)));
+  Stream s = m.Build();
+
+  ASSERT_EQ(2U, s.size());
+  EXPECT_EQ(kX64Movq, s[0]->arch_opcode());
+  EXPECT_EQ(kOffset, s.ToInt32(s[0]->InputAt(1)));
+  EXPECT_EQ(kX64Shr, s[1]->arch_opcode());
+}
 
 TEST_F(TurboshaftInstructionSelectorTest, AtomicStoreWithWriteBarrier) {
   if (v8_flags.disable_write_barriers) return;
   StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
                   MachineType::Pointer(), MachineType::AnyTagged());
   m.Store(m.Parameter(0), m.Parameter(1), m.Parameter(2),
-          StoreOp::Kind::Aligned(BaseTaggedness::kTaggedBase).Atomic(),
+          StoreOp::Kind::Aligned(BaseTaggedness::kTaggedBase)
+              .Atomic(AtomicMemoryOrder::kSeqCst),
           MemoryRepresentation::TaggedPointer(),
-          WriteBarrierKind::kFullWriteBarrier, AtomicMemoryOrder::kSeqCst);
+          WriteBarrierKind::kFullWriteBarrier);
   m.Return(m.Int32Constant(0));
   Stream s = m.Build(kAllExceptNopInstructions);
   ASSERT_EQ(2U, s.size());

@@ -4,14 +4,20 @@
 
 #include "src/wasm/baseline/liftoff-assembler.h"
 
+#include <algorithm>
+#include <cstring>
+#include <iterator>
 #include <optional>
 #include <sstream>
+#include <type_traits>
 
+#include "src/base/bits.h"
 #include "src/base/platform/memory.h"
 #include "src/codegen/assembler-inl.h"
 #include "src/codegen/macro-assembler-inl.h"
 #include "src/compiler/linkage.h"
 #include "src/compiler/wasm-compiler.h"
+#include "src/init/v8.h"
 #include "src/utils/ostreams.h"
 #include "src/wasm/baseline/liftoff-assembler-inl.h"
 #include "src/wasm/baseline/liftoff-register.h"
@@ -147,12 +153,119 @@ void InitMergeRegion(LiftoffAssembler::CacheState* target_state,
   }
 }
 
+// Fast path for initializing clean locals in {MergeIntoNewState}.
+// Preconditions: {locals_source[0..effective_num_locals)} contains only stack
+// slots and distinct registers whose exact set is {local_regs} and is disjoint
+// from {target->used_registers}.
+void CopyCleanLocals(LiftoffAssembler::CacheState* target,
+                     const VarState* locals_source, VarState* locals_target,
+                     uint32_t effective_num_locals, LiftoffRegList local_regs) {
+  DCHECK_GT(effective_num_locals, 0u);
+  static_assert(std::is_trivially_copyable_v<VarState>);
+  // Update metadata before {std::memcpy} so {target} and {local_regs} do not
+  // stay live across the call (enabling a tail call on the fast path).
+  target->set_used_once(local_regs);
+  std::memcpy(locals_target, locals_source,
+              effective_num_locals * sizeof(VarState));
+}
+
+V8_NOINLINE void MergeIntoNewStateSlow(LiftoffAssembler* assm,
+                                       LiftoffAssembler::CacheState* target,
+                                       uint32_t arity, uint32_t stack_depth,
+                                       LiftoffRegList local_regs,
+                                       bool locals_are_clean) {
+  uint32_t num_locals = assm->num_locals();
+  uint32_t effective_num_locals = target->stack_height() - stack_depth - arity;
+  DCHECK(effective_num_locals == 0 || effective_num_locals == num_locals);
+  const LiftoffAssembler::CacheState& source_state = *assm->cache_state();
+  const VarState* source_begin = source_state.stack_state.data();
+  VarState* target_begin = target->stack_state.data();
+
+  // Compute the starts of the different regions, for source and target (see
+  // pictograms in {MergeIntoNewState}).
+  const VarState* locals_source = source_begin;
+  const VarState* stack_prefix_source = source_begin + num_locals;
+  const VarState* discarded_source = stack_prefix_source + stack_depth;
+  const VarState* merge_source = source_state.stack_state.end() - arity;
+  VarState* locals_target = target_begin;
+  VarState* stack_prefix_target = target_begin + effective_num_locals;
+  VarState* merge_target = target_begin + effective_num_locals + stack_depth;
+
+  ParallelMove parallel_move{assm};
+
+  // The merge region is often empty, hence check for this before doing any
+  // work (even though not needed for correctness).
+  if (arity) {
+    // If there is more than one operand in the merge region, a stack-to-stack
+    // move can interfere with a register reload, which would not be handled
+    // correctly by the ParallelMove. To avoid this, spill all registers in
+    // this region.
+    MergeAllowRegisters allow_registers =
+        arity == 1 ? kRegistersAllowed : kRegistersNotAllowed;
+    // Initialize the merge region. If this region moves, try to turn stack
+    // slots into registers since we need to load the value anyways.
+    MergeKeepStackSlots keep_merge_stack_slots =
+        target->stack_height() == source_state.stack_height()
+            ? kKeepStackSlots
+            : kTurnStackSlotsIntoRegisters;
+    // Shift spill offsets down to keep slots contiguous. We place the merge
+    // region right after the "stack prefix", if it exists.
+    int merge_region_stack_offset =
+        discarded_source == source_begin
+            ? LiftoffAssembler::StaticStackFrameSize()
+            : discarded_source[-1].offset();
+    InitMergeRegion(target, merge_source, merge_target, arity,
+                    keep_merge_stack_slots, kConstantsNotAllowed,
+                    allow_registers, kNoReuseRegisters, local_regs,
+                    merge_region_stack_offset, parallel_move);
+  }
+
+  // Initialize the locals region. Here, stack slots stay stack slots (because
+  // they do not move). Try to keep registers in registers, but avoid
+  // duplicates.
+  if (effective_num_locals) {
+    if (V8_LIKELY(locals_are_clean &&
+                  (local_regs & target->used_registers).is_empty())) {
+      CopyCleanLocals(target, locals_source, locals_target,
+                      effective_num_locals, local_regs);
+    } else {
+      InitMergeRegion(target, locals_source, locals_target,
+                      effective_num_locals, kKeepStackSlots,
+                      kConstantsNotAllowed, kRegistersAllowed,
+                      kNoReuseRegisters, local_regs, 0, parallel_move);
+    }
+  }
+  // Consistency check: All the {local_regs} are really in use now.
+  DCHECK_EQ(local_regs, target->used_registers & local_regs);
+
+  // Last, initialize the "stack prefix" region. Here, constants are allowed,
+  // but registers which are already used for the merge region or locals must be
+  // moved to other registers or spilled. If a register appears twice in the
+  // source region, ensure to use the same register twice in the target region.
+  if (stack_depth) {
+    InitMergeRegion(target, stack_prefix_source, stack_prefix_target,
+                    stack_depth, kKeepStackSlots, kConstantsAllowed,
+                    kRegistersAllowed, kReuseRegisters, LiftoffRegList{}, 0,
+                    parallel_move);
+  }
+}
+
 }  // namespace
 
-LiftoffAssembler::CacheState LiftoffAssembler::MergeIntoNewState(
-    uint32_t num_locals, uint32_t arity, uint32_t stack_depth,
-    IgnoreLocals ignore_locals) {
-  CacheState target{zone()};
+void LiftoffAssembler::MergeIntoNewState(CacheState* target, uint32_t arity,
+                                         uint32_t stack_depth,
+                                         IgnoreLocals ignore_locals) {
+  DCHECK_NE(target, &cache_state_);
+  DCHECK(target->stack_state.empty());
+  DCHECK(target->used_registers.is_empty());
+  DCHECK_EQ(target->cached_instance_data, no_reg);
+  DCHECK_EQ(target->cached_mem_start, no_reg);
+  DCHECK_EQ(target->cached_mem_index, CacheState::kNoCachedMemIndex);
+  DCHECK(target->last_spilled_regs.is_empty());
+  DCHECK(!target->frozen);
+  DCHECK(std::all_of(std::begin(target->register_use_count),
+                     std::end(target->register_use_count),
+                     [](uint32_t count) { return count == 0; }));
 
   // The source state looks like this:
   // |------locals------|---(stack prefix)---|--(discarded)--|----merge----|
@@ -170,101 +283,87 @@ LiftoffAssembler::CacheState LiftoffAssembler::MergeIntoNewState(
   // that state.
 
   if (cache_state_.cached_instance_data != no_reg) {
-    target.SetInstanceCacheRegister(cache_state_.cached_instance_data);
+    target->SetInstanceCacheRegister(cache_state_.cached_instance_data);
   }
 
   DCHECK_EQ(cache_state_.cached_mem_start == no_reg,
             cache_state_.cached_mem_index == CacheState::kNoCachedMemIndex);
   if (cache_state_.cached_mem_start != no_reg) {
-    target.SetMemStartCacheRegister(cache_state_.cached_mem_start,
-                                    cache_state_.cached_mem_index);
+    target->SetMemStartCacheRegister(cache_state_.cached_mem_start,
+                                     cache_state_.cached_mem_index);
   }
 
   uint32_t effective_num_locals =
-      ignore_locals == kIgnoreLocals ? 0 : num_locals;
+      ignore_locals == kIgnoreLocals ? 0 : num_locals_;
   uint32_t target_height = effective_num_locals + stack_depth + arity;
   // Can't copy more values than we have. If this fails, you may have passed
   // a {stack_depth} that includes locals.
   DCHECK_LE(target_height, cache_state_.stack_height());
 
-  target.stack_state.resize_no_init(target_height);
+  target->stack_state.resize_no_init(target_height);
 
-  const VarState* source_begin = cache_state_.stack_state.data();
-  VarState* target_begin = target.stack_state.data();
+  const VarState* locals_source = cache_state_.stack_state.data();
+  VarState* locals_target = target->stack_state.data();
 
-  // Compute the starts of the different regions, for source and target (see
-  // pictograms above).
-  const VarState* locals_source = source_begin;
-  const VarState* stack_prefix_source = source_begin + num_locals;
-  const VarState* discarded_source = stack_prefix_source + stack_depth;
-  const VarState* merge_source = cache_state_.stack_state.end() - arity;
-  VarState* locals_target = target_begin;
-  VarState* stack_prefix_target = target_begin + effective_num_locals;
-  VarState* merge_target = target_begin + effective_num_locals + stack_depth;
-
-  // Try to keep locals and the merge region in their registers. Registers used
-  // multiple times need to be copied to another free register. Compute the list
-  // of used registers.
-  LiftoffRegList used_regs;
-  for (auto& src : base::VectorOf(locals_source, effective_num_locals)) {
-    if (src.is_reg()) used_regs.set(src.reg());
-  }
-  // If there is more than one operand in the merge region, a stack-to-stack
-  // move can interfere with a register reload, which would not be handled
-  // correctly by the ParallelMove. To avoid this, spill all registers in
-  // this region.
-  MergeAllowRegisters allow_registers =
-      arity <= 1 ? kRegistersAllowed : kRegistersNotAllowed;
-  if (allow_registers) {
-    for (auto& src : base::VectorOf(merge_source, arity)) {
-      if (src.is_reg()) used_regs.set(src.reg());
+  // Scan locals to collect {local_regs} and check whether they can be copied in
+  // bulk (no constants or duplicate registers). Merge-region registers do not
+  // need to be collected here: {arity == 1} runs first and marks its register
+  // in {target->used_registers}, and {arity > 1} disallows registers.
+  LiftoffRegList local_regs;
+  bool locals_are_clean = true;
+  for (const VarState *src = locals_source,
+                      *end = locals_source + effective_num_locals;
+       src < end; ++src) {
+    if (src->is_stack()) continue;
+    if (src->is_const()) {
+      locals_are_clean = false;
+    } else {
+      DCHECK(src->is_reg());
+      LiftoffRegList reg_mask{src->reg()};
+      if (V8_UNLIKELY(!(local_regs & reg_mask).is_empty())) {
+        locals_are_clean = false;
+      }
+      local_regs |= reg_mask;
     }
   }
 
-  ParallelMove parallel_move{this};
-
-  // The merge region is often empty, hence check for this before doing any
-  // work (even though not needed for correctness).
-  if (arity) {
-    // Initialize the merge region. If this region moves, try to turn stack
-    // slots into registers since we need to load the value anyways.
-    MergeKeepStackSlots keep_merge_stack_slots =
-        target_height == cache_state_.stack_height()
-            ? kKeepStackSlots
-            : kTurnStackSlotsIntoRegisters;
-    // Shift spill offsets down to keep slots contiguous. We place the merge
-    // region right after the "stack prefix", if it exists.
-    int merge_region_stack_offset = discarded_source == source_begin
-                                        ? StaticStackFrameSize()
-                                        : discarded_source[-1].offset();
-    InitMergeRegion(&target, merge_source, merge_target, arity,
-                    keep_merge_stack_slots, kConstantsNotAllowed,
-                    allow_registers, kNoReuseRegisters, used_regs,
-                    merge_region_stack_offset, parallel_move);
+  // Fast path: no stack prefix and clean locals, with either no merge values or
+  // a single register merge value that does not collide with {local_regs}.
+  // Copies directly without constructing a {ParallelMove}.
+  if (V8_LIKELY(stack_depth == 0 && locals_are_clean)) {
+    if (arity == 0) {
+      if (effective_num_locals) {
+        CopyCleanLocals(target, locals_source, locals_target,
+                        effective_num_locals, local_regs);
+      }
+      return;
+    }
+    if (arity == 1) {
+      const VarState* merge_source = cache_state_.stack_state.end() - 1;
+      if (merge_source->is_reg()) {
+        LiftoffRegister merge_reg = merge_source->reg();
+        if ((local_regs & LiftoffRegList{merge_reg}).is_empty()) {
+          DCHECK(target->is_free(merge_reg));
+          int merge_region_stack_offset =
+              num_locals_ == 0 ? StaticStackFrameSize()
+                               : locals_source[num_locals_ - 1].offset();
+          int target_offset =
+              NextSpillOffset(merge_source->kind(), merge_region_stack_offset);
+          target->inc_used(merge_reg);
+          locals_target[effective_num_locals] =
+              VarState(merge_source->kind(), merge_reg, target_offset);
+          if (effective_num_locals) {
+            CopyCleanLocals(target, locals_source, locals_target,
+                            effective_num_locals, local_regs);
+          }
+          return;
+        }
+      }
+    }
   }
 
-  // Initialize the locals region. Here, stack slots stay stack slots (because
-  // they do not move). Try to keep register in registers, but avoid duplicates.
-  if (effective_num_locals) {
-    InitMergeRegion(&target, locals_source, locals_target, effective_num_locals,
-                    kKeepStackSlots, kConstantsNotAllowed, kRegistersAllowed,
-                    kNoReuseRegisters, used_regs, 0, parallel_move);
-  }
-  // Consistency check: All the {used_regs} are really in use now.
-  DCHECK_EQ(used_regs, target.used_registers & used_regs);
-
-  // Last, initialize the "stack prefix" region. Here, constants are allowed,
-  // but registers which are already used for the merge region or locals must be
-  // moved to other registers or spilled. If a register appears twice in the
-  // source region, ensure to use the same register twice in the target region.
-  if (stack_depth) {
-    InitMergeRegion(&target, stack_prefix_source, stack_prefix_target,
-                    stack_depth, kKeepStackSlots, kConstantsAllowed,
-                    kRegistersAllowed, kReuseRegisters, used_regs, 0,
-                    parallel_move);
-  }
-
-  return target;
+  MergeIntoNewStateSlow(this, target, arity, stack_depth, local_regs,
+                        locals_are_clean);
 }
 
 void LiftoffAssembler::CacheState::Steal(CacheState& source) {
@@ -285,6 +384,8 @@ int GetSafepointIndexForStackSlot(const VarState& slot) {
   // kFixedFrameSizeAboveFp - kSystemPointerSize) - (fp - slot.offset())' =
   // 'slot.offset() + kFixedFrameSizeAboveFp - kSystemPointerSize'.
   // Concretely, the index of the first stack slot is '4'.
+  DCHECK(is_reference(slot.kind()));
+  DCHECK_EQ(0, slot.offset() % kSystemPointerSize);
   return (slot.offset() + StandardFrameConstants::kFixedFrameSizeAboveFp -
           kSystemPointerSize) /
          kSystemPointerSize;
@@ -314,19 +415,51 @@ void LiftoffAssembler::CacheState::GetTaggedSlotsForOOLCode(
   }
 }
 
-void LiftoffAssembler::CacheState::DefineSafepoint(
-    SafepointTableBuilder::Safepoint& safepoint) {
+void LiftoffAssembler::RecordTaggedLocalSlots() {
+  DCHECK_EQ(num_locals_, cache_state_.stack_height());
+  DCHECK(tagged_locals_slots_.IsEmpty());
+  if (!has_ref_values()) return;
   // Go in reversed order to set the higher bits first; this avoids cost for
   // growing the underlying bitvector.
-  for (const auto& slot : base::Reversed(stack_state)) {
+  for (const VarState& slot : base::Reversed(cache_state_.stack_state)) {
     if (is_reference(slot.kind())) {
-      // TODO(v8:14422): References that are not on the stack now will get lost
-      // at the moment. Once v8:14422 is resolved, this `continue` should be
-      // revisited and potentially updated to a DCHECK.
-      if (!slot.is_stack()) continue;
+      tagged_locals_slots_.Add(GetSafepointIndexForStackSlot(slot), zone());
+    }
+  }
+}
+
+void LiftoffAssembler::DropLocals() {
+  if (num_locals_ > kInlineLocalKinds) {
+    base::Free(more_local_kinds_);
+  }
+  num_locals_ = 0;
+  tagged_locals_slots_.Clear();
+}
+
+void LiftoffAssembler::DefineSafepoint(
+    SafepointTableBuilder::Safepoint& safepoint) {
+  DCHECK_LE(num_locals_, cache_state_.stack_state.size());
+#ifdef ENABLE_SLOW_DCHECKS
+  for (uint32_t i = 0; i < num_locals_; ++i) {
+    const VarState& slot = cache_state_.stack_state[i];
+    if (is_reference(slot.kind())) {
+      DCHECK(slot.is_stack());
+      DCHECK(
+          tagged_locals_slots_.Contains(GetSafepointIndexForStackSlot(slot)));
+    }
+  }
+#endif
+  // Go in reversed order to set the higher bits first; this avoids cost for
+  // growing the underlying bitvector.
+  base::Vector<const VarState> operand_slots =
+      base::VectorOf(cache_state_.stack_state).SubVectorFrom(num_locals_);
+  for (const VarState& slot : base::Reversed(operand_slots)) {
+    if (is_reference(slot.kind())) {
+      DCHECK(slot.is_stack());
       safepoint.DefineTaggedStackSlot(GetSafepointIndexForStackSlot(slot));
     }
   }
+  safepoint.DefineTaggedStackSlots(tagged_locals_slots_);
 }
 
 void LiftoffAssembler::CacheState::DefineSafepointWithCalleeSavedRegisters(
@@ -642,14 +775,109 @@ void LiftoffAssembler::SpillLocals() {
   }
 }
 
-void LiftoffAssembler::SpillAllRegisters() {
-  for (VarState& slot : cache_state_.stack_state) {
-    if (!slot.is_reg()) continue;
-    Spill(slot.offset(), slot.reg(), slot.kind());
-    slot.MakeStack();
+void LiftoffAssembler::SpillLocalsForLoop(uint32_t keep_locals_mask,
+                                          int min_free_gp, int min_free_fp,
+                                          int min_free_simd) {
+  VarState* locals = cache_state_.stack_state.data();
+  uint32_t candidate_mask = 0;
+  for (uint32_t local_index = 0; local_index < num_locals_; ++local_index) {
+    VarState& slot = locals[local_index];
+    if (slot.is_stack()) continue;
+    bool can_keep =
+        local_index < 32 && ((keep_locals_mask >> local_index) & 1u) != 0;
+    if (!can_keep || !slot.is_reg()) {
+      Spill(&slot);
+      continue;
+    }
+    candidate_mask |= uint32_t{1} << local_index;
   }
+
+  if (candidate_mask == 0) return;
+
+  // Pass 1 (high-to-low): Spill any candidate local whose register is aliased
+  // (`get_use_count > 1`) with another local or an operand stack slot.
+  // Iterating high-to-low keeps lower-indexed locals (parameters first) when
+  // two candidate locals share a register.
+  uint32_t remaining = candidate_mask;
+  while (remaining != 0) {
+    uint32_t local_index = 31u - base::bits::CountLeadingZeros32(remaining);
+    uint32_t bit = uint32_t{1} << local_index;
+    remaining &= ~bit;
+    VarState& slot = locals[local_index];
+    DCHECK(slot.is_reg());
+    if (cache_state_.get_use_count(slot.reg()) > 1) {
+      Spill(&slot);
+      candidate_mask &= ~bit;
+    }
+  }
+
+  if (candidate_mask == 0) return;
+
+  // Pass 2 (high-to-low): Leave enough free registers per class for the loop
+  // body so keeping loop-read register locals does not cause extra spilling
+  // inside the loop.
+  int free_gp = static_cast<int>(
+      kGpCacheRegList.MaskOut(cache_state_.used_registers).GetNumRegsSet());
+  int free_fp = static_cast<int>(
+      kFpCacheRegList.MaskOut(cache_state_.used_registers).GetNumRegsSet());
+  int free_simd =
+      kHasIndependentSimd128Regs
+          ? static_cast<int>(
+                kSimd128CacheRegList.MaskOut(cache_state_.used_registers)
+                    .GetNumRegsSet())
+          : 0;
+
+  auto budgets_met = [&]() {
+    return free_gp >= min_free_gp && free_fp >= min_free_fp &&
+           (!kHasIndependentSimd128Regs || free_simd >= min_free_simd);
+  };
+  if (budgets_met()) return;
+
+  remaining = candidate_mask;
+  while (remaining != 0) {
+    uint32_t local_index = 31u - base::bits::CountLeadingZeros32(remaining);
+    remaining &= ~(uint32_t{1} << local_index);
+    VarState& slot = locals[local_index];
+    DCHECK(slot.is_reg());
+    LiftoffRegister reg = slot.reg();
+    DCHECK_EQ(1u, cache_state_.get_use_count(reg));
+    if (reg.is_gp() || (kNeedI64RegPair && reg.is_gp_pair())) {
+      if (free_gp < min_free_gp) {
+        Spill(&slot);
+        free_gp += 1 + static_cast<int>(kNeedI64RegPair && reg.is_gp_pair());
+        if (budgets_met()) break;
+      }
+    } else if (kHasIndependentSimd128Regs && reg.is_simd128()) {
+      if (free_simd < min_free_simd) {
+        Spill(&slot);
+        ++free_simd;
+        if (budgets_met()) break;
+      }
+    } else {
+      if (free_fp < min_free_fp) {
+        Spill(&slot);
+        free_fp += 1 + static_cast<int>(kNeedS128RegPair && reg.is_fp_pair());
+        if (budgets_met()) break;
+      }
+    }
+  }
+}
+
+void LiftoffAssembler::SpillAllRegisters() {
+#ifdef DEBUG
+  DCHECK(!disallow_spill_all_registers_);
+#endif
   cache_state_.ClearAllCacheRegisters();
-  cache_state_.reset_used_registers();
+  if (cache_state_.used_registers.is_empty()) return;
+  // Iterate backwards, spilling register slots until all registers are free.
+  for (VarState* slot = cache_state_.stack_state.end() - 1;; --slot) {
+    DCHECK_LE(cache_state_.stack_state.begin(), slot);
+    if (!slot->is_reg()) continue;
+    Spill(slot->offset(), slot->reg(), slot->kind());
+    cache_state_.dec_used(slot->reg());
+    slot->MakeStack();
+    if (cache_state_.used_registers.is_empty()) break;
+  }
 }
 
 void LiftoffAssembler::ClearRegister(
@@ -752,9 +980,6 @@ void LiftoffAssembler::PrepareBuiltinCall(
   }
   // Execute the stack transfers before filling the instance register.
   parallel_move.Execute();
-
-  // Reset register use counters.
-  cache_state_.reset_used_registers();
 }
 
 void LiftoffAssembler::PrepareCall(const ValueKindSig* sig,
@@ -798,7 +1023,7 @@ void LiftoffAssembler::PrepareCall(const ValueKindSig* sig,
   if (target && param_regs.has(LiftoffRegister(*target))) {
     // Find another free register. Since all platforms have more cache regs
     // than param regs, this will always succeed.
-    static_assert(arraysize(kGpParamRegisters) <
+    static_assert(std::size(kGpParamRegisters) <
                   kGpCacheRegList.GetNumRegsSet());
     LiftoffRegList free_regs = kGpCacheRegList.MaskOut(param_regs);
     DCHECK(!free_regs.is_empty());
@@ -813,25 +1038,14 @@ void LiftoffAssembler::PrepareCall(const ValueKindSig* sig,
   DropValues(num_params);
 
   // Spill all remaining cache slots.
-  cache_state_.ClearAllCacheRegisters();
-  // Iterate backwards, spilling register slots until all registers are free.
-  if (!cache_state_.used_registers.is_empty()) {
-    for (auto* slot = cache_state_.stack_state.end() - 1;; --slot) {
-      DCHECK_LE(cache_state_.stack_state.begin(), slot);
-      if (!slot->is_reg()) continue;
-      Spill(slot->offset(), slot->reg(), slot->kind());
-      cache_state_.dec_used(slot->reg());
-      slot->MakeStack();
-      if (cache_state_.used_registers.is_empty()) break;
-    }
-  }
+  SpillAllRegisters();
   // All slots are either spilled on the stack, or hold constants now.
   DCHECK(std::all_of(
       cache_state_.stack_state.begin(), cache_state_.stack_state.end(),
       [](const VarState& slot) { return slot.is_stack() || slot.is_const(); }));
 
   if (param_slots > 0) {
-    RecordPushedCallArgs(param_slots);
+    RecordPushedCallArgs(AddArgumentPaddingSlots(param_slots));
     stack_slots.Construct(param_slots);
   }
   // Execute the stack transfers before filling the instance register.
@@ -1197,6 +1411,20 @@ void LiftoffAssembler::set_num_locals(uint32_t num_locals) {
         base::Malloc(num_locals * sizeof(ValueKind)));
     DCHECK_NOT_NULL(more_local_kinds_);
   }
+}
+
+// static
+void LiftoffVarState::HandleInvalidSpillOffset(int offset) {
+  // Negative or misaligned offsets indicate an internal Liftoff bug.
+  CHECK_LE(0, offset);
+  CHECK_EQ(0, offset & 3);
+  // Spill offsets are packed into 26 bits (4-byte aligned, [0, 256 MiB)).
+  // Exceeding 256 MiB requires ~16.8M simultaneously live v128 values (~16,800
+  // unconsumed 1,000-return calls; locals cap at 0.8 MiB and single-value
+  // opcodes at ~58 MiB), which is near-impossible in production and would
+  // immediately stack-overflow at runtime. Treat it as OOM, consistent with
+  // Assembler::GrowBuffer.
+  V8::FatalProcessOutOfMemory(nullptr, "Liftoff frame too large");
 }
 
 std::ostream& operator<<(std::ostream& os, LiftoffVarState slot) {

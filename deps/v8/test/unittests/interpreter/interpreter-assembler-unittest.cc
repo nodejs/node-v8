@@ -4,6 +4,8 @@
 
 #include "test/unittests/interpreter/interpreter-assembler-unittest.h"
 
+#include <iterator>
+
 #include "src/builtins/builtins-inl.h"
 #include "src/codegen/code-stub-assembler-inl.h"
 #include "src/codegen/interface-descriptors.h"
@@ -132,7 +134,7 @@ InterpreterAssemblerTest::InterpreterAssemblerForTest::IsUnsignedShortOperand(
 #error "Unknown Architecture"
 #endif
     Matcher<c::Node*> bytes[2];
-    for (int i = 0; i < static_cast<int>(arraysize(bytes)); i++) {
+    for (int i = 0; i < static_cast<int>(std::size(bytes)); i++) {
       bytes[i] = IsLoad(
           MachineType::Uint8(),
           c::IsParameter(InterpreterDispatchDescriptor::kBytecodeArray),
@@ -166,7 +168,7 @@ InterpreterAssemblerTest::InterpreterAssemblerForTest::IsSignedShortOperand(
 #error "Unknown Architecture"
 #endif
     Matcher<c::Node*> bytes[2];
-    for (int i = 0; i < static_cast<int>(arraysize(bytes)); i++) {
+    for (int i = 0; i < static_cast<int>(std::size(bytes)); i++) {
       bytes[i] = IsLoad(
           (i == 0) ? MachineType::Int8() : MachineType::Uint8(),
           c::IsParameter(InterpreterDispatchDescriptor::kBytecodeArray),
@@ -200,7 +202,7 @@ InterpreterAssemblerTest::InterpreterAssemblerForTest::IsUnsignedQuadOperand(
 #error "Unknown Architecture"
 #endif
     Matcher<c::Node*> bytes[4];
-    for (int i = 0; i < static_cast<int>(arraysize(bytes)); i++) {
+    for (int i = 0; i < static_cast<int>(std::size(bytes)); i++) {
       bytes[i] = IsLoad(
           MachineType::Uint8(),
           c::IsParameter(InterpreterDispatchDescriptor::kBytecodeArray),
@@ -239,7 +241,7 @@ InterpreterAssemblerTest::InterpreterAssemblerForTest::IsSignedQuadOperand(
 #error "Unknown Architecture"
 #endif
     Matcher<c::Node*> bytes[4];
-    for (int i = 0; i < static_cast<int>(arraysize(bytes)); i++) {
+    for (int i = 0; i < static_cast<int>(std::size(bytes)); i++) {
       bytes[i] = IsLoad(
           (i == 0) ? MachineType::Int8() : MachineType::Uint8(),
           c::IsParameter(InterpreterDispatchDescriptor::kBytecodeArray),
@@ -458,14 +460,11 @@ TARGET_TEST_F(InterpreterAssemblerTest, CallRuntime) {
         Matcher<c::Node*> function_table = c::IsExternalConstant(
             ExternalReference::runtime_function_table_address_for_unittests(
                 isolate()));
-        Matcher<c::Node*> function =
-            c::IsIntPtrAdd(function_table,
-                           c::IsChangeUint32ToWord(c::IsInt32Mul(
-                               Eq(function_id),
-                               c::IsInt32Constant(sizeof(Runtime::Function)))));
+        Matcher<c::Node*> function_offset =
+            c::IsWordShl(c::IsChangeUint32ToWord(Eq(function_id)),
+                         c::IsIntPtrConstant(kSystemPointerSizeLog2));
         Matcher<c::Node*> function_entry =
-            m.IsLoad(MachineType::Pointer(), function,
-                     c::IsIntPtrConstant(offsetof(Runtime::Function, entry)));
+            m.IsLoad(MachineType::Pointer(), function_table, function_offset);
 
         c::Node* call_runtime =
             m.CallRuntimeN(function_id, context, registers, result_size);

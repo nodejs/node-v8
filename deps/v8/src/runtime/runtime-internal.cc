@@ -439,6 +439,9 @@ Tagged<Object> BytecodeBudgetInterruptWithStackCheck(Isolate* isolate,
   DirectHandle<JSFunction> function = args.at<JSFunction>(0);
   TRACE_EVENT("v8.execute", "V8.BytecodeBudgetInterruptWithStackCheck");
 
+  const bool was_osr_tiering_in_progress =
+      function->has_feedback_vector() && function->osr_tiering_in_progress();
+
   // Check for stack interrupts here so that we can fold the interrupt check
   // into bytecode budget interrupts.
   StackLimitCheck check(isolate);
@@ -452,6 +455,16 @@ Tagged<Object> BytecodeBudgetInterruptWithStackCheck(Isolate* isolate,
     if (!IsUndefined(return_value)) {
       return return_value;
     }
+  }
+
+  if (V8_LIKELY(!v8_flags.always_osr) && was_osr_tiering_in_progress &&
+      function->has_feedback_vector() && !function->osr_tiering_in_progress() &&
+      function->feedback_vector()->maybe_has_optimized_osr_code()) {
+    // An OSR job for this function just finalized during HandleInterrupts().
+    // Raise the interrupt budget without incrementing osr_urgency so entering
+    // newly cached Maglev OSR code does not immediately trigger TurboFan OSR.
+    function->SetInterruptBudget(isolate, BudgetModification::kRaise);
+    return ReadOnlyRoots(isolate).undefined_value();
   }
 
   isolate->tiering_manager()->OnInterruptTick(function, code_kind);
@@ -529,10 +542,11 @@ RUNTIME_FUNCTION(Runtime_AllocateInYoungGeneration) {
   HandleScope scope(isolate);
   DCHECK_EQ(2, args.length());
   // TODO(v8:13070): Align allocations in the builtins that call this.
-  int size = ALIGN_TO_ALLOCATION_ALIGNMENT(args.smi_value_at(0));
+  int size_in_tagged = args.smi_value_at(0);
+  CHECK_LE(static_cast<uint32_t>(size_in_tagged), kMaxInt / kTaggedSize);
+  int size = ALIGN_TO_ALLOCATION_ALIGNMENT(size_in_tagged * kTaggedSize);
   int flags = args.smi_value_at(1);
   AllocationAlignment alignment = static_cast<AllocationAlignment>(flags);
-  CHECK(IsAligned(size, kTaggedSize));
   CHECK_GT(size, 0);
 
   // TODO(v8:9472): Until double-aligned allocation is fixed for new-space
@@ -548,11 +562,12 @@ RUNTIME_FUNCTION(Runtime_AllocateInOldGeneration) {
   HandleScope scope(isolate);
   DCHECK_EQ(2, args.length());
   // TODO(v8:13070): Align allocations in the builtins that call this.
-  int size = ALIGN_TO_ALLOCATION_ALIGNMENT(args.smi_value_at(0));
+  int size_in_tagged = args.smi_value_at(0);
+  CHECK_LE(static_cast<uint32_t>(size_in_tagged), kMaxInt / kTaggedSize);
+  int size = ALIGN_TO_ALLOCATION_ALIGNMENT(size_in_tagged * kTaggedSize);
   int flags = args.smi_value_at(1);
 
   AllocationAlignment alignment = static_cast<AllocationAlignment>(flags);
-  CHECK(IsAligned(size, kTaggedSize));
   CHECK_GT(size, 0);
   return *isolate->factory()->NewFillerObject(
       size, alignment, AllocationType::kOld, AllocationOrigin::kGeneratedCode);

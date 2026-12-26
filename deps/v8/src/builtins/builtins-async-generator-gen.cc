@@ -7,7 +7,6 @@
 #include "src/builtins/builtins.h"
 #include "src/codegen/code-stub-assembler-inl.h"
 #include "src/execution/frames-inl.h"
-#include "src/execution/messages.h"
 #include "src/objects/js-generator.h"
 #include "src/objects/js-promise.h"
 #include "src/objects/microtask.h"
@@ -89,10 +88,6 @@ class AsyncGeneratorBuiltinsAssembler : public AsyncBuiltinsAssembler {
         generator, offsetof(JSGeneratorObject, continuation_),
         SmiConstant(JSGeneratorObject::kGeneratorClosed));
   }
-
-  void CallResumeGeneratorTrampolineAndCatch(
-      TNode<Context> context, TNode<JSAsyncGeneratorObject> generator,
-      TNode<Object> value);
 
   inline TNode<HeapObject> LoadFirstAsyncGeneratorRequestFromQueue(
       const TNode<JSGeneratorObject> generator) {
@@ -223,54 +218,6 @@ AsyncGeneratorBuiltinsAssembler::AllocateAsyncGeneratorRequest(
   StoreObjectFieldRoot(request, offsetof(AsyncGeneratorRequest, next_),
                        RootIndex::kUndefinedValue);
   return CAST(request);
-}
-
-void AsyncGeneratorBuiltinsAssembler::CallResumeGeneratorTrampolineAndCatch(
-    TNode<Context> context, TNode<JSAsyncGeneratorObject> generator,
-    TNode<Object> value) {
-  TVARIABLE(Object, var_exception);
-  Label if_exception(this, Label::kDeferred), done(this);
-  {
-    compiler::ScopedExceptionHandler handler(this, &if_exception,
-                                             &var_exception);
-    CallBuiltin(Builtin::kResumeGeneratorTrampoline, context, value, generator);
-    Goto(&done);
-  }
-
-  BIND(&if_exception);
-  {
-    // The async generator body itself is wrapped in a try-finally/try-catch, so
-    // only a StackOverflow thrown in ResumeGeneratorTrampoline, the callee
-    // entry prologue, or an OSR entry prologue (which precedes exception
-    // handler setup) can reach this handler.
-#ifdef DEBUG
-    CSA_DCHECK(this, Word32BinaryNot(IsGeneratorClosed(generator)));
-    CSA_DCHECK(this, TaggedIsNotSmi(var_exception.value()));
-    CSA_DCHECK(this,
-               HasInstanceType(CAST(var_exception.value()), JS_ERROR_TYPE));
-    TNode<Object> message = GetProperty(context, CAST(var_exception.value()),
-                                        isolate()->factory()->message_string());
-    TNode<String> expected = StringConstant(
-        MessageFormatter::TemplateString(MessageTemplate::kStackOverflow));
-    CSA_DCHECK(this,
-               TaggedEqual(CallRuntime(Runtime::kStringEqual,
-                                       NoContextConstant(), message, expected),
-                           TrueConstant()));
-#endif
-    // Clear the pending message since the exception is converted into a
-    // promise rejection rather than propagating as an uncaught exception.
-    SetPendingMessage(TheHoleConstant());
-    // Close the generator before rejecting so that input_or_debug_pos_ (which
-    // ResumeGeneratorTrampoline already overwrote with the resume value) is not
-    // left holding a non-Smi value while the generator appears suspended, and
-    // so subsequent requests in the queue see a closed generator.
-    CloseGenerator(generator);
-    CallBuiltin(Builtin::kAsyncGeneratorReject, context, generator,
-                var_exception.value());
-    Goto(&done);
-  }
-
-  BIND(&done);
 }
 
 void AsyncGeneratorBuiltinsAssembler::AsyncGeneratorAwaitResume(
@@ -653,11 +600,41 @@ TF_BUILTIN(AsyncGeneratorYieldWithAwait, AsyncGeneratorBuiltinsAssembler) {
   const TNode<JSPromise> outer_promise =
       LoadPromiseFromAsyncGeneratorRequest(request);
 
-  // Fast path: for non-thenable values without hooks/debug active, enqueue
-  // a specialized AsyncResumeTask instead of going through Await() which
-  // allocates closures. This saves ~3 heap allocations per yield.
-  Label slow_path(this), enqueue_resume_task(this);
-  BranchIfNonThenable(context, value, &enqueue_resume_task, &slow_path);
+  // Fast path: for non-thenable values without hooks/debug active, either
+  // resolve the request immediately (when unobservable) or enqueue a
+  // specialized AsyncResumeTask instead of going through Await() which
+  // allocates closures.
+  Label slow_path(this), non_thenable(this), enqueue_resume_task(this),
+      direct_resolve(this);
+  BranchIfNonThenable(context, value, &non_thenable, &slow_path);
+
+  BIND(&non_thenable);
+  {
+    // When this generator was resumed directly from RunMicrotasks (no enclosing
+    // JS frames within this checkpoint), the microtask queue is empty, and no
+    // further requests are queued on this generator, resolving the request
+    // immediately is unobservable and skips the AsyncResumeTask microtask tick.
+    GotoIfNot(
+        LoadRuntimeFlag(
+            ExternalReference::address_of_async_generator_direct_await_flag()),
+        &enqueue_resume_task);
+    GotoIfNot(IsUndefined(LoadObjectField(
+                  request, offsetof(AsyncGeneratorRequest, next_))),
+              &enqueue_resume_task);
+    GotoIfForceSlowPath(&enqueue_resume_task);
+    GotoIf(IsPromiseThenProtectorCellInvalid(), &enqueue_resume_task);
+    GotoIfNot(IsResumedByCurrentMicrotask(CAST(generator)),
+              &enqueue_resume_task);
+    BranchIfMicrotaskQueueEmpty(LoadNativeContext(context), &direct_resolve,
+                                &enqueue_resume_task);
+  }
+
+  BIND(&direct_resolve);
+  {
+    CallBuiltin(Builtin::kAsyncGeneratorResolve, context, generator, value,
+                FalseConstant());
+    Return(UndefinedConstant());
+  }
 
   BIND(&enqueue_resume_task);
   {
@@ -782,6 +759,8 @@ TF_BUILTIN(AsyncGeneratorReturn, AsyncGeneratorBuiltinsAssembler) {
 
   BIND(&await_exception);
   {
+    // The exception is handled here, so its message must not stay pending.
+    SetPendingMessage(TheHoleConstant());
     GotoIf(IsGeneratorStateClosed(state), &closed_await_exception);
     // Tail call to AsyncGeneratorResumeNext
     AsyncGeneratorAwaitResume(context, generator, var_exception.value(),

@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "include/v8-function.h"
@@ -301,40 +302,40 @@ namespace {
 class ThreadLocalStorageTest : public Thread, public ::testing::Test {
  public:
   ThreadLocalStorageTest() : Thread(Options("ThreadLocalStorageTest")) {
-    for (size_t i = 0; i < arraysize(keys_); ++i) {
+    for (size_t i = 0; i < std::size(keys_); ++i) {
       keys_[i] = Thread::CreateThreadLocalKey();
     }
   }
   ~ThreadLocalStorageTest() override {
-    for (size_t i = 0; i < arraysize(keys_); ++i) {
+    for (size_t i = 0; i < std::size(keys_); ++i) {
       Thread::DeleteThreadLocalKey(keys_[i]);
     }
   }
 
   void Run() final {
-    for (size_t i = 0; i < arraysize(keys_); i++) {
+    for (size_t i = 0; i < std::size(keys_); i++) {
       CHECK(!Thread::HasThreadLocal(keys_[i]));
     }
-    for (size_t i = 0; i < arraysize(keys_); i++) {
+    for (size_t i = 0; i < std::size(keys_); i++) {
       Thread::SetThreadLocal(keys_[i], GetValue(i));
     }
-    for (size_t i = 0; i < arraysize(keys_); i++) {
+    for (size_t i = 0; i < std::size(keys_); i++) {
       CHECK(Thread::HasThreadLocal(keys_[i]));
     }
-    for (size_t i = 0; i < arraysize(keys_); i++) {
+    for (size_t i = 0; i < std::size(keys_); i++) {
       CHECK_EQ(GetValue(i), Thread::GetThreadLocal(keys_[i]));
       CHECK_EQ(GetValue(i), Thread::GetExistingThreadLocal(keys_[i]));
     }
-    for (size_t i = 0; i < arraysize(keys_); i++) {
-      Thread::SetThreadLocal(keys_[i], GetValue(arraysize(keys_) - i - 1));
+    for (size_t i = 0; i < std::size(keys_); i++) {
+      Thread::SetThreadLocal(keys_[i], GetValue(std::size(keys_) - i - 1));
     }
-    for (size_t i = 0; i < arraysize(keys_); i++) {
+    for (size_t i = 0; i < std::size(keys_); i++) {
       CHECK(Thread::HasThreadLocal(keys_[i]));
     }
-    for (size_t i = 0; i < arraysize(keys_); i++) {
-      CHECK_EQ(GetValue(arraysize(keys_) - i - 1),
+    for (size_t i = 0; i < std::size(keys_); i++) {
+      CHECK_EQ(GetValue(std::size(keys_) - i - 1),
                Thread::GetThreadLocal(keys_[i]));
-      CHECK_EQ(GetValue(arraysize(keys_) - i - 1),
+      CHECK_EQ(GetValue(std::size(keys_) - i - 1),
                Thread::GetExistingThreadLocal(keys_[i]));
     }
   }
@@ -361,6 +362,26 @@ TEST(StackTest, GetCurrentStackPosition) {
   EXPECT_NE(nullptr, Stack::GetCurrentStackPosition());
 }
 
+#ifdef V8_OS_WIN
+TEST(StackTest, GetCommittedStackLimit) {
+  uintptr_t reserved_limit = Stack::GetReservedStackLimit();
+  uintptr_t committed_limit = Stack::GetCommittedStackLimit();
+  uintptr_t current_pos = Stack::GetCurrentStackPosition();
+  uintptr_t stack_start = Stack::GetStackStart();
+  EXPECT_LE(reserved_limit, committed_limit);
+  EXPECT_LE(committed_limit, current_pos);
+  EXPECT_LE(current_pos, stack_start);
+#if defined(V8_TARGET_ARCH_X64) || defined(V8_TARGET_ARCH_ARM64)
+  EXPECT_EQ(committed_limit,
+            reinterpret_cast<NT_TIB64*>(NtCurrentTeb())->StackLimit);
+#elif defined(V8_TARGET_ARCH_32_BIT)
+  EXPECT_EQ(committed_limit,
+            reinterpret_cast<uintptr_t>(
+                reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackLimit));
+#endif
+}
+#endif  // V8_OS_WIN
+
 #if !defined(V8_OS_FUCHSIA)
 TEST(StackTest, StackVariableInBounds) {
   void* dummy;
@@ -370,8 +391,55 @@ TEST(StackTest, StackVariableInBounds) {
             Stack::GetRealStackAddressForSlot(&dummy));
   EXPECT_LE(static_cast<void*>(Stack::GetCurrentStackPosition()),
             Stack::GetRealStackAddressForSlot(&dummy));
+  if (void* reserved_limit = Stack::GetReservedStackLimit()) {
+    EXPECT_LE(reserved_limit,
+              static_cast<void*>(Stack::GetCurrentStackPosition()));
+  }
 }
 #endif  // !V8_OS_FUCHSIA
+
+#if defined(V8_OS_WIN) || defined(V8_OS_DARWIN) || defined(V8_OS_LINUX) || \
+    defined(V8_OS_ANDROID)
+namespace {
+class ReservedStackLimitThread : public Thread {
+ public:
+  ReservedStackLimitThread() : Thread(Options("ReservedStackLimitThread")) {}
+
+  void Run() override {
+    void* reserved_limit = Stack::GetReservedStackLimit();
+    ASSERT_NE(nullptr, reserved_limit);
+    void* sp = Stack::GetCurrentStackPosition();
+    void* stack_start = Stack::GetStackStart();
+    EXPECT_LE(reserved_limit, sp);
+    EXPECT_LE(sp, stack_start);
+    Stack::StackBounds bounds = Stack::GetStackBounds();
+    EXPECT_EQ(stack_start, static_cast<void*>(bounds.start));
+    EXPECT_EQ(reserved_limit, static_cast<void*>(bounds.reserved_limit));
+  }
+};
+}  // namespace
+
+TEST(StackTest, GetReservedStackLimit) {
+  // Call GetReservedStackLimit() before GetStackStart() on the main thread to
+  // exercise initializing the cached bounds from this entry point.
+  void* main_reserved_limit = Stack::GetReservedStackLimit();
+#if defined(V8_OS_WIN) || defined(V8_OS_DARWIN)
+  EXPECT_NE(nullptr, main_reserved_limit);
+#endif
+  if (main_reserved_limit) {
+    EXPECT_LE(main_reserved_limit,
+              static_cast<void*>(Stack::GetCurrentStackPosition()));
+    EXPECT_LE(static_cast<void*>(Stack::GetCurrentStackPosition()),
+              static_cast<void*>(Stack::GetStackStart()));
+  }
+
+  // On a spawned worker thread, GetReservedStackLimit() is always available
+  // (even on musl or under `ulimit -s unlimited`).
+  ReservedStackLimitThread thread;
+  ASSERT_TRUE(thread.Start());
+  thread.Join();
+}
+#endif
 
 using SetDataReadOnlyTest = ::testing::Test;
 

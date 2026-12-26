@@ -12,7 +12,6 @@
 namespace v8 {
 
 class ApiFunction;
-class CFunctionInfo;
 
 namespace internal {
 
@@ -49,8 +48,6 @@ enum class IsolateFieldId : uint8_t;
   V(handle_scope_limit_address, "HandleScope::limit")                          \
   V(exception_address, "Isolate::exception")                                   \
   V(address_of_pending_message, "address_of_pending_message")                  \
-  V(promise_hook_flags_address, "Isolate::promise_hook_flags_address()")       \
-  V(promise_hook_address, "Isolate::promise_hook_address()")                   \
   V(async_event_delegate_address, "Isolate::async_event_delegate_address()")   \
   V(debug_is_active_address, "Debug::is_active_address()")                     \
   V(debug_hook_on_function_call_address,                                       \
@@ -80,6 +77,8 @@ enum class IsolateFieldId : uint8_t;
   V(abort_with_sandbox_violation, "abort_with_sandbox_violation")              \
   V(address_of_log_or_trace_osr, "v8_flags.log_or_trace_osr")                  \
   V(address_of_builtin_subclassing_flag, "v8_flags.builtin_subclassing")       \
+  V(address_of_correctness_fuzzer_suppressions_flag,                           \
+    "v8_flags.correctness_fuzzer_suppressions")                                \
   V(address_of_double_abs_constant, "double_absolute_constant")                \
   V(address_of_double_neg_constant, "double_negate_constant")                  \
   V(address_of_enable_experimental_regexp_engine,                              \
@@ -91,6 +90,8 @@ enum class IsolateFieldId : uint8_t;
   V(address_of_log10_offset_table, "log10_offset_table")                       \
   V(address_of_min_int, "LDoubleConstant::min_int")                            \
   V(address_of_js_pr_3883_flag, "v8_flags.js_pr_3883")                         \
+  V(address_of_async_generator_direct_await_flag,                              \
+    "v8_flags.async_generator_direct_await")                                   \
   V(address_of_mock_arraybuffer_allocator_flag,                                \
     "v8_flags.mock_arraybuffer_allocator")                                     \
   V(address_of_one_half, "LDoubleConstant::one_half")                          \
@@ -99,8 +100,6 @@ enum class IsolateFieldId : uint8_t;
   V(address_of_track_array_buffer_views_flag,                                  \
     "v8_flags.track_array_buffer_view")                                        \
   V(address_of_uint32_bias, "uint32_bias")                                     \
-  V(allocate_and_initialize_young_external_pointer_table_entry,                \
-    "AllocateAndInitializeYoungExternalPointerTableEntry")                     \
   V(baseline_pc_for_next_executed_bytecode,                                    \
     "BaselinePCForNextExecutedBytecode")                                       \
   V(bytecode_size_table_address, "Bytecodes::bytecode_size_table_address")     \
@@ -147,6 +146,8 @@ enum class IsolateFieldId : uint8_t;
   V(ieee754_sinh_function, "base::ieee754::sinh")                              \
   V(ieee754_tan_function, "base::ieee754::tan")                                \
   V(ieee754_tanh_function, "base::ieee754::tanh")                              \
+  V(initialize_fast_api_external_object_value,                                 \
+    "InitializeFastApiExternalObjectValue")                                    \
   V(insert_remembered_set_function, "Heap::InsertIntoRememberedSetFromCode")   \
   V(invalidate_prototype_chains_function,                                      \
     "JSObject::InvalidatePrototypeChains()")                                   \
@@ -236,7 +237,6 @@ enum class IsolateFieldId : uint8_t;
   IF_WASM(V, wasm_return_jspi_stack, "wasm_return_jspi_stack")                 \
   IF_WASM(V, wasm_return_wasmfx_stack, "wasm_return_wasmfx_stack")             \
   IF_WASM(V, wasm_retire_stack, "wasm_retire_stack")                           \
-  IF_WASM(V, wasmfx_set_wasm_code, "wasmfx_set_wasm_code")                     \
   IF_WASM(V, wasm_cont_bind, "wasm_cont_bind")                                 \
   IF_WASM(V, wasm_switch_to_the_central_stack,                                 \
           "wasm::switch_to_the_central_stack")                                 \
@@ -262,7 +262,6 @@ enum class IsolateFieldId : uint8_t;
   IF_WASM(V, wasm_float32_to_int64_sat, "wasm::float32_to_int64_sat_wrapper")  \
   IF_WASM(V, wasm_float32_to_uint64_sat,                                       \
           "wasm::float32_to_uint64_sat_wrapper")                               \
-  IF_WASM(V, wasm_float64_pow, "wasm::float64_pow")                            \
   IF_WASM(V, wasm_float64_to_int64, "wasm::float64_to_int64_wrapper")          \
   IF_WASM(V, wasm_float64_to_uint64, "wasm::float64_to_uint64_wrapper")        \
   IF_WASM(V, wasm_float64_to_int64_sat, "wasm::float64_to_int64_sat_wrapper")  \
@@ -369,6 +368,7 @@ enum class IsolateFieldId : uint8_t;
           "wasm::WebAssemblyModuleCustomSections")                             \
   IF_WASM(V, wasm_WebAssemblyModuleExports, "wasm::WebAssemblyModuleExports")  \
   IF_WASM(V, wasm_WebAssemblyModuleImports, "wasm::WebAssemblyModuleImports")  \
+  IF_WASM(V, wasm_WebAssemblyPromising, "wasm::WebAssemblyPromising")          \
   IF_WASM(V, wasm_WebAssemblyTableGet, "wasm::WebAssemblyTableGet")            \
   IF_WASM(V, wasm_WebAssemblyTableGetLength,                                   \
           "wasm::WebAssemblyTableGetLength")                                   \
@@ -594,15 +594,6 @@ class ExternalReference {
   static ExternalReference Create(StatsCounter* counter);
   static V8_EXPORT_PRIVATE ExternalReference Create(ApiFunction* ptr,
                                                     Type type);
-  // The following version is used by JSCallReducer in the compiler
-  // to create a reference for a fast API call, with one or more
-  // overloads. In simulator builds, it additionally "registers"
-  // the overloads with the simulator to ensure it maintains a
-  // mapping of callable Address'es to a function signature, encoding
-  // GP and FP arguments.
-  static V8_EXPORT_PRIVATE ExternalReference
-  Create(Isolate* isolate, ApiFunction* ptr, Type type, Address* c_functions,
-         const CFunctionInfo* const* c_signatures, unsigned num_functions);
   static ExternalReference Create(const Runtime::Function* f);
   static V8_EXPORT_PRIVATE ExternalReference Create(Runtime::FunctionId id);
   static ExternalReference Create(IsolateFieldId id, Isolate* isolate);
@@ -658,7 +649,7 @@ class ExternalReference {
   // IsolateFieldId.
   V8_EXPORT_PRIVATE Address address() const;
 
-  int32_t offset_from_root_register() const;
+  V8_EXPORT_PRIVATE int32_t offset_from_root_register() const;
 
   // Creates a redirection trampoline for given C function and signature for
   // simulated builds.

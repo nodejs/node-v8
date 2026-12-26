@@ -17,9 +17,6 @@ class WasmBuiltinsAssembler : public CodeStubAssembler {
 
   TNode<WasmTrustedInstanceData> LoadInstanceDataFromFrame();
 
-  TNode<WasmTrustedInstanceData> LoadTrustedDataFromInstance(
-      TNode<WasmInstanceObject>);
-
   TNode<NativeContext> LoadContextFromWasmOrJsFrame();
 
   TNode<NativeContext> LoadContextFromInstanceData(
@@ -30,8 +27,11 @@ class WasmBuiltinsAssembler : public CodeStubAssembler {
   TNode<FixedArray> LoadFuncRefsFromInstanceData(
       TNode<WasmTrustedInstanceData>);
 
-  TNode<FixedArray> LoadManagedObjectMapsFromInstanceData(
-      TNode<WasmTrustedInstanceData>);
+  // Converts a tagged value to float64 (calling NonNumberToNumber for
+  // non-Numbers) and canonicalizes NaNs under
+  // --correctness-fuzzer-suppressions (crbug.com/597906360).
+  TNode<Float64T> ChangeTaggedToWasmFloat64(TNode<Context> context,
+                                            TNode<Object> input);
 
   TNode<Float64T> StringToFloat64(TNode<String>);
 
@@ -39,6 +39,10 @@ class WasmBuiltinsAssembler : public CodeStubAssembler {
 
   TNode<Object> LoadWasmRefFromSlot(TNode<Object> object,
                                     TNode<IntPtrT> offset);
+
+  TNode<Object> SelectCallIndirectTarget(TNode<BoolT> is_same_instance,
+                                         TNode<Smi> same_instance_target,
+                                         TNode<Symbol> cross_instance_symbol);
 };
 
 }  // namespace internal

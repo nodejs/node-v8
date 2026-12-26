@@ -5,6 +5,7 @@
 #ifndef V8_COMPILER_BACKEND_RISCV_INSTRUCTION_SELECTOR_RISCV_H_
 #define V8_COMPILER_BACKEND_RISCV_INSTRUCTION_SELECTOR_RISCV_H_
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -105,6 +106,8 @@ class RiscvOperandGenerator final : public OperandGenerator {
         return UseRegister(node);
       }
       if ((constant->IsIntegral() && constant->integral() == 0) ||
+          (constant->kind == ConstantOp::Kind::kSmi &&
+           constant->smi().value() == 0) ||
           (constant->kind == ConstantOp::Kind::kFloat32 &&
            constant->float32().get_bits() == 0) ||
           (constant->kind == ConstantOp::Kind::kFloat64 &&
@@ -298,8 +301,8 @@ static void VisitBinop(InstructionSelector* selector, OpIndex node,
 
   DCHECK_NE(0u, input_count);
   DCHECK_EQ(1u, output_count);
-  DCHECK_GE(arraysize(inputs), input_count);
-  DCHECK_GE(arraysize(outputs), output_count);
+  DCHECK_GE(std::size(inputs), input_count);
+  DCHECK_GE(std::size(outputs), output_count);
 
   selector->EmitWithContinuation(opcode, output_count, outputs, input_count,
                                  inputs, cont);
@@ -465,12 +468,12 @@ static Instruction* VisitCompare(InstructionSelector* selector,
     if (right.IsImmediate()) {
       InstructionOperand temps[1] = {g.TempRegister()};
       return selector->EmitWithContinuation(opcode, 0, nullptr, input_count,
-                                            inputs, arraysize(temps), temps,
+                                            inputs, std::size(temps), temps,
                                             cont);
     } else {
       InstructionOperand temps[2] = {g.TempRegister(), g.TempRegister()};
       return selector->EmitWithContinuation(opcode, 0, nullptr, input_count,
-                                            inputs, arraysize(temps), temps,
+                                            inputs, std::size(temps), temps,
                                             cont);
     }
   }
@@ -513,7 +516,10 @@ void VisitFloat64Compare(InstructionSelector* selector, OpIndex node,
     VisitCompare(selector, kRiscvCmpD, g.UseRegister(lhs), g.UseImmediate(rhs),
                  cont);
   } else if (selector->MatchZero(lhs)) {
-    VisitCompare(selector, kRiscvCmpD, g.UseImmediate(lhs), g.UseRegister(rhs),
+    // Keep the immediate on the right-hand side so that input 0 of the
+    // emitted compare is always a register, like VisitFloat32Compare.
+    cont->Commute();
+    VisitCompare(selector, kRiscvCmpD, g.UseRegister(rhs), g.UseImmediate(lhs),
                  cont);
   } else {
     VisitCompare(selector, kRiscvCmpD, g.UseRegister(lhs), g.UseRegister(rhs),
@@ -553,8 +559,10 @@ Instruction* VisitWordCompare(InstructionSelector* selector, OpIndex node,
             return VisitCompare(selector, opcode, g.UseRegister(left),
                                 g.UseImmediate(right), cont);
           } else {
-              return VisitCompare(selector, opcode, g.UseRegister(left),
-                                  g.UseRegister(right), cont);
+            // A zero needs no register: the branch compares against the
+            // zero register.
+            return VisitCompare(selector, opcode, g.UseRegister(left),
+                                g.UseRegisterOrImmediateZero(right), cont);
           }
           break;
         case kSignedLessThan:
@@ -570,6 +578,13 @@ Instruction* VisitWordCompare(InstructionSelector* selector, OpIndex node,
       }
     }
   } else {
+    // A Smi zero is not an integral immediate, but an equality branch can
+    // still compare against the zero register.
+    if (!cont->IsSet() &&
+        (cont->condition() == kEqual || cont->condition() == kNotEqual)) {
+      return VisitCompare(selector, opcode, g.UseRegister(left),
+                          g.UseRegisterOrImmediateZero(right), cont);
+    }
     return VisitCompare(selector, opcode, g.UseRegister(left),
                         g.UseRegister(right), cont);
   }
@@ -636,7 +651,7 @@ void EmitWord32CompareZero(InstructionSelector* selector, OpIndex value,
     inputs[input_count++] = g.UseRegisterAtEnd(cont->false_value());
   }
   selector->EmitWithContinuation(kRiscvCmpZero32, 0, nullptr, input_count,
-                                 inputs, arraysize(temps), temps, cont);
+                                 inputs, std::size(temps), temps, cont);
 }
 #endif
 
@@ -693,9 +708,9 @@ void InstructionSelector::VisitBitcastWord32PairToFloat64(OpIndex node) {
   // TODO(nicohartmann@): We could try to emit a better sequence here.
   InstructionOperand zero = sequence()->AddImmediate(Constant(0.0));
   InstructionOperand temp = g.TempDoubleRegister();
-  Emit(kRiscvFloat64InsertHighWord32, temp, zero, g.Use(hi));
+  Emit(kRiscvFloat64InsertHighWord32, temp, zero, g.UseRegister(hi));
   Emit(kRiscvFloat64InsertLowWord32, g.DefineSameAsFirst(node), temp,
-       g.Use(lo));
+       g.UseRegister(lo));
 }
 
 void InstructionSelector::VisitFloat64InsertLowWord32(OpIndex node) {
@@ -744,6 +759,17 @@ void InstructionSelector::EmitPrepareResults(
       }
       int offset = call_descriptor->GetOffsetToReturns();
       int reverse_slot = -output.location.GetLocation() - offset;
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+      if (call_descriptor->IsAnyWasmFunctionCall() &&
+          output.location.GetType() == MachineType::AnyTagged() &&
+          IsReallyUsed(output.node)) {
+        InstructionOperand temp = g.TempRegister();
+        MarkAsRepresentation(MachineRepresentation::kTagged, temp);
+        Emit(kRiscvPeek, temp, g.UseImmediate(reverse_slot));
+        EmitDecompressTaggedValue(output.node, temp);
+        continue;
+      }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
       Emit(kRiscvPeek, g.DefineAsRegister(output.node),
            g.UseImmediate(reverse_slot));
     }
@@ -1601,7 +1627,7 @@ void InstructionSelector::VisitI32x4DotI8x16I7x16AddS(OpIndex node) {
   auto input2 = g.UseUniqueRegister(op.input(2));
   opcode |= EncodeRegisterConstraint(RiscvRegisterConstraint::kNoInput2Overlap);
   Emit(opcode, g.DefineAsRegister(node), input0, input1, input2,
-       arraysize(temps), temps);
+       std::size(temps), temps);
 }
 
 void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
@@ -1616,7 +1642,7 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
   RiscvOperandGenerator g(this);
   // uint8_t shuffle32x4[4];
   // ArchOpcode opcode;
-  // if (TryMatchArchShuffle(shuffle, arch_shuffles, arraysize(arch_shuffles),
+  // if (TryMatchArchShuffle(shuffle, arch_shuffles, std::size(arch_shuffles),
   //                         is_swizzle, &opcode)) {
   //   VisitRRR(this, opcode, node);
   //   return;
@@ -1807,8 +1833,8 @@ void InstructionSelector::VisitTruncateFloat64ToFloat16RawBits(OpIndex node) {
   InstructionOperand inputs[] = {g.UseRegister(op.input())};
   InstructionOperand outputs[] = {g.DefineAsRegister(node)};
   InstructionOperand temps[] = {g.TempDoubleRegister()};
-  Emit(kRiscvFloat64ToFloat16RawBits, arraysize(outputs), outputs,
-       arraysize(inputs), inputs, arraysize(temps), temps);
+  Emit(kRiscvFloat64ToFloat16RawBits, std::size(outputs), outputs,
+       std::size(inputs), inputs, std::size(temps), temps);
 }
 
 void InstructionSelector::VisitChangeFloat16RawBitsToFloat64(OpIndex node) {
@@ -1817,8 +1843,8 @@ void InstructionSelector::VisitChangeFloat16RawBitsToFloat64(OpIndex node) {
   InstructionOperand inputs[] = {g.UseRegister(op.input())};
   InstructionOperand outputs[] = {g.DefineAsRegister(node)};
   InstructionOperand temps[] = {g.TempDoubleRegister()};
-  Emit(kRiscvFloat16RawBitsToFloat64, arraysize(outputs), outputs,
-       arraysize(inputs), inputs, arraysize(temps), temps);
+  Emit(kRiscvFloat16RawBitsToFloat64, std::size(outputs), outputs,
+       std::size(inputs), inputs, std::size(temps), temps);
 }
 
 // static
@@ -1841,9 +1867,26 @@ void InstructionSelector::AddOutputToSelectContinuation(OperandGenerator* g,
   continuation_outputs_.push_back(g->DefineAsRegister(node));
 }
 
-void InstructionSelector::EmitDecompressTaggedParam(
-    OpIndex node, InstructionOperand temp_op) {
+void InstructionSelector::EmitDecompressTaggedValue(OpIndex node,
+                                                    InstructionOperand src_op) {
+#ifdef V8_ENABLE_SANDBOX
+  RiscvOperandGenerator g(this);
+  InstructionOperand result_op = g.DefineAsRegister(node);
+  MachineRepresentation rep =
+      sequence()->GetRepresentation(GetVirtualRegister(node));
+  DCHECK(IsAnyTagged(rep) || IsAnyCompressed(rep));
+  InstructionCode opcode = kRiscvLoadDecompressTagged;
+  if (IsAnyCompressed(rep)) {
+    // Compressed values in a stack slot can be loaded with a zero-extending
+    // 32-bit load; in a register they must be zero-extended explicitly.
+    opcode = UnallocatedOperand::cast(src_op).HasFixedSlotPolicy()
+                 ? kRiscvLwu
+                 : kRiscvZeroExtendWord;
+  }
+  Emit(opcode, 1, &result_op, 1, &src_op);
+#else
   UNREACHABLE();
+#endif  // V8_ENABLE_SANDBOX
 }
 
 #if V8_ENABLE_WEBASSEMBLY
