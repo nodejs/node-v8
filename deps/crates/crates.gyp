@@ -2,7 +2,7 @@
   'variables': {
     'cargo%': 'cargo',
     'cargo_vendor_dir': './vendor',
-    'temporal_capi_dir': 'temporal_capi-v0_2',
+    'temporal_capi_dir': 'temporal_capi-v1',
     'zoneinfo64_dir': 'zoneinfo64-v0_3',
     'temporal_zoneinfo64_data_output': '<(SHARED_INTERMEDIATE_DIR)/src/builtins/builtins-temporal-zoneinfo64-data.cc',
     'cargo_rust_target%': '',
