@@ -225,6 +225,407 @@ TEST_F(DisasmS390Test, SixBytes) {
   VERIFY_RUN();
 }
 
+TEST_F(DisasmS390Test, AddRegister) {
+  SET_UP();
+
+  // RR format.
+  COMPARE(ar(r1, r2), "1a12           ar\tr1,r2");
+  COMPARE(ar(fp, ip), "1abc           ar\tfp,ip");
+  COMPARE(ar(sp, r0), "1af0           ar\tsp,r0");
+  COMPARE(alr(r2, r3), "1e23           alr\tr2,r3");
+  COMPARE(alr(r13, r14), "1ede           alr\tr13,r14");
+  // RRE format.
+  COMPARE(agr(r1, r2), "b9080012       agr\tr1,r2");
+  COMPARE(agr(sp, r0), "b90800f0       agr\tsp,r0");
+  COMPARE(agfr(r5, r6), "b9180056       agfr\tr5,r6");
+  COMPARE(algr(r7, r8), "b90a0078       algr\tr7,r8");
+  COMPARE(algfr(r9, r10), "b91a009a       algfr\tr9,r10");
+  COMPARE(alcr(r1, r2), "b9980012       alcr\tr1,r2");
+  COMPARE(alcgr(r3, r4), "b9880034       alcgr\tr3,r4");
+  // RRF-a format.
+  COMPARE(ark(r1, r2, r3), "b9f83012       ark\tr1,r2,r3");
+  COMPARE(ark(sp, fp, ip), "b9f8c0fb       ark\tsp,fp,ip");
+  COMPARE(agrk(r7, r8, r9), "b9e89078       agrk\tr7,r8,r9");
+  COMPARE(alrk(r10, r9, r8), "b9fa80a9       alrk\tr10,r9,r8");
+  COMPARE(algrk(r1, r2, r3), "b9ea3012       algrk\tr1,r2,r3");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, SubRegister) {
+  SET_UP();
+
+  // RR format.
+  COMPARE(sr(r1, r2), "1b12           sr\tr1,r2");
+  COMPARE(sr(fp, ip), "1bbc           sr\tfp,ip");
+  COMPARE(sr(sp, r0), "1bf0           sr\tsp,r0");
+  COMPARE(slr(r2, r3), "1f23           slr\tr2,r3");
+  COMPARE(slr(r13, r14), "1fde           slr\tr13,r14");
+  // RRE format.
+  COMPARE(sgr(r1, r2), "b9090012       sgr\tr1,r2");
+  COMPARE(sgr(sp, r0), "b90900f0       sgr\tsp,r0");
+  COMPARE(sgfr(r5, r6), "b9190056       sgfr\tr5,r6");
+  COMPARE(slgr(r7, r8), "b90b0078       slgr\tr7,r8");
+  COMPARE(slgfr(r9, r10), "b91b009a       slgfr\tr9,r10");
+  COMPARE(slbr(r1, r2), "b9990012       slbr\tr1,r2");
+  COMPARE(slbgr(r3, r4), "b9890034       slbgr\tr3,r4");
+  // RRF-a format.
+  COMPARE(srk(r1, r2, r3), "b9f93012       srk\tr1,r2,r3");
+  COMPARE(srk(sp, fp, ip), "b9f9c0fb       srk\tsp,fp,ip");
+  COMPARE(sgrk(r7, r8, r9), "b9e99078       sgrk\tr7,r8,r9");
+  COMPARE(slrk(r10, r9, r8), "b9fb80a9       slrk\tr10,r9,r8");
+  COMPARE(slgrk(r1, r2, r3), "b9eb3012       slgrk\tr1,r2,r3");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, AddImmediate) {
+  SET_UP();
+
+  // RI-a format.
+  COMPARE(ahi(r1, Operand(10)), "a71a000a       ahi\tr1,10");
+  COMPARE(ahi(r2, Operand(-1)), "a72affff       ahi\tr2,-1");
+  COMPARE(aghi(r3, Operand(-8)), "a73bfff8       aghi\tr3,-8");
+  // RIL-a format.
+  COMPARE(afi(r4, Operand(100000)), "c249000186a0   afi\tr4,100000");
+  COMPARE(afi(r5, Operand(-100000)), "c259fffe7960   afi\tr5,-100000");
+  COMPARE(agfi(r6, Operand(70000)), "c26800011170   agfi\tr6,70000");
+  COMPARE(agfi(r7, Operand(-70000)), "c278fffeee90   agfi\tr7,-70000");
+  // RIL-a format (logical immediate, printed unsigned).
+  COMPARE(alfi(r1, Operand(100000)), "c21b000186a0   alfi\tr1,100000");
+  COMPARE(algfi(r2, Operand(70000)), "c22a00011170   algfi\tr2,70000");
+  // RIE-d format.
+  COMPARE(ahik(r1, r2, Operand(5)), "ec12000500d8   ahik\tr1,r2,5");
+  COMPARE(aghik(r3, r4, Operand(-2)), "ec34fffe00d9   aghik\tr3,r4,-2");
+  COMPARE(alhsik(r1, r2, Operand(5)), "ec12000500da   alhsik\tr1,r2,5");
+  COMPARE(alhsik(r5, r6, Operand(-3)), "ec56fffd00da   alhsik\tr5,r6,-3");
+  COMPARE(alghsik(r3, r4, Operand(7)), "ec34000700db   alghsik\tr3,r4,7");
+  COMPARE(alghsik(r7, r8, Operand(-2)), "ec78fffe00db   alghsik\tr7,r8,-2");
+  // SIY format (memory-immediate, logical).
+  COMPARE(alsi(MemOperand(r9, 16), Operand(5)),
+          "eb059010006e   alsi\t16(r9),5");
+  COMPARE(algsi(MemOperand(r1, -8), Operand(5)),
+          "eb051ff8ff7e   algsi\t-8(r1),5");
+  COMPARE(alsi(MemOperand(r1, 8), Operand(-3)),
+          "ebfd1008006e   alsi\t8(r1),-3");
+  COMPARE(algsi(MemOperand(r2, 8), Operand(-3)),
+          "ebfd2008007e   algsi\t8(r2),-3");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, AddMemory) {
+  SET_UP();
+
+  // RX-a format.
+  COMPARE(a(r1, MemOperand(r2, 100)), "5a102064       a\tr1,100(r2)");
+  COMPARE(a(r3, MemOperand(r4, r5, 4095)), "5a345fff       a\tr3,4095(r4,r5)");
+  COMPARE(ah(r1, MemOperand(r2, 6)), "4a102006       ah\tr1,6(r2)");
+  COMPARE(ah(r2, MemOperand(r3, r4, 100)), "4a234064       ah\tr2,100(r3,r4)");
+  COMPARE(al_z(r1, MemOperand(r2, 100)), "5e102064       al\tr1,100(r2)");
+  COMPARE(al_z(r3, MemOperand(r4, r5, 4095)),
+          "5e345fff       al\tr3,4095(r4,r5)");
+  // RXY-a format.
+  COMPARE(ay(r1, MemOperand(r2, 4096)), "e3102000015a   ay\tr1,4096(r2)");
+  COMPARE(ay(r4, MemOperand(r5, -8)), "e3405ff8ff5a   ay\tr4,-8(r5)");
+  COMPARE(ag(r1, MemOperand(r2, 8)), "e31020080008   ag\tr1,8(r2)");
+  COMPARE(agf(r5, MemOperand(r6, 16)), "e35060100018   agf\tr5,16(r6)");
+  COMPARE(ahy(r3, MemOperand(r4, -2)), "e3304ffeff7a   ahy\tr3,-2(r4)");
+  COMPARE(ag(r2, MemOperand(r3, r4, -16)),
+          "e3234ff0ff08   ag\tr2,-16(r3,r4)");
+  COMPARE(alg(r1, MemOperand(r2, 8)), "e3102008000a   alg\tr1,8(r2)");
+  COMPARE(alg(r3, MemOperand(r4, r5, -8)),
+          "e3345ff8ff0a   alg\tr3,-8(r4,r5)");
+  COMPARE(algf(r5, MemOperand(r6, r7, 16)),
+          "e3567010001a   algf\tr5,16(r6,r7)");
+  COMPARE(aly(r3, MemOperand(r4, -2)), "e3304ffeff5e   aly\tr3,-2(r4)");
+  // SIY format (memory-immediate).
+  COMPARE(asi(MemOperand(r9, 16), Operand(5)), "eb059010006a   asi\t16(r9),5");
+  COMPARE(agsi(MemOperand(r1, -8), Operand(-1)),
+          "ebff1ff8ff7a   agsi\t-8(r1),-1");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, SubImmediateMemory) {
+  SET_UP();
+
+  // RIL-a format (logical immediate).
+  COMPARE(slfi(r1, Operand(1000)), "c215000003e8   slfi\tr1,1000");
+  COMPARE(slgfi(r2, Operand(70000)), "c22400011170   slgfi\tr2,70000");
+  // RX-a format.
+  COMPARE(s(r1, MemOperand(r2, 100)), "5b102064       s\tr1,100(r2)");
+  COMPARE(s(r3, MemOperand(r4, r5, 4095)), "5b345fff       s\tr3,4095(r4,r5)");
+  COMPARE(sh(r1, MemOperand(r2, 6)), "4b102006       sh\tr1,6(r2)");
+  COMPARE(sh(r2, MemOperand(r3, r4, 100)), "4b234064       sh\tr2,100(r3,r4)");
+  COMPARE(sl(r1, MemOperand(r2, 100)), "5f102064       sl\tr1,100(r2)");
+  COMPARE(sl(r3, MemOperand(r4, r5, 4095)),
+          "5f345fff       sl\tr3,4095(r4,r5)");
+  // RXY-a format.
+  COMPARE(sy(r3, MemOperand(r4, 4096)), "e3304000015b   sy\tr3,4096(r4)");
+  COMPARE(sy(r3, MemOperand(r4, r5, -8)), "e3345ff8ff5b   sy\tr3,-8(r4,r5)");
+  COMPARE(sg(r5, MemOperand(r6, r7, 24)), "e35670180009   sg\tr5,24(r6,r7)");
+  COMPARE(sg(r1, MemOperand(r2, -8)), "e3102ff8ff09   sg\tr1,-8(r2)");
+  COMPARE(sgf(r8, MemOperand(r9, -16)), "e3809ff0ff19   sgf\tr8,-16(r9)");
+  COMPARE(slg(r2, MemOperand(r3, -16)), "e3203ff0ff0b   slg\tr2,-16(r3)");
+  COMPARE(slgf(r4, MemOperand(r5, r6, 24)),
+          "e3456018001b   slgf\tr4,24(r5,r6)");
+  COMPARE(sly(r7, MemOperand(r8, -8)), "e3708ff8ff5f   sly\tr7,-8(r8)");
+  COMPARE(shy(r3, MemOperand(r4, -2)), "e3304ffeff7b   shy\tr3,-2(r4)");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, MulRegisterImmediate) {
+  SET_UP();
+
+  // RR format.
+  COMPARE(mr_z(r1, r2), "1c12           mr\tr1,r2");
+  COMPARE(mr_z(fp, ip), "1cbc           mr\tfp,ip");
+  COMPARE(mr_z(sp, r0), "1cf0           mr\tsp,r0");
+  // RRE format.
+  COMPARE(msr(r1, r2), "b2520012       msr\tr1,r2");
+  COMPARE(msgr(r1, r2), "b90c0012       msgr\tr1,r2");
+  COMPARE(msgr(sp, r0), "b90c00f0       msgr\tsp,r0");
+  COMPARE(msgfr(r5, r6), "b91c0056       msgfr\tr5,r6");
+  COMPARE(mlr(r7, r8), "b9960078       mlr\tr7,r8");
+  COMPARE(mlgr(r9, r10), "b986009a       mlgr\tr9,r10");
+  // RRF-a format.
+  COMPARE(mgrk(r1, r2, r3), "b9ec3012       mgrk\tr1,r2,r3");
+  COMPARE(mgrk(sp, fp, ip), "b9ecc0fb       mgrk\tsp,fp,ip");
+  COMPARE(msrkc(r7, r8, r9), "b9fd9078       msrkc\tr7,r8,r9");
+  COMPARE(msgrkc(r10, r9, r8), "b9ed80a9       msgrkc\tr10,r9,r8");
+  // RI-a format.
+  COMPARE(mhi(r1, Operand(10)), "a71c000a       mhi\tr1,10");
+  COMPARE(mhi(r2, Operand(-1)), "a72cffff       mhi\tr2,-1");
+  COMPARE(mghi(r3, Operand(-8)), "a73dfff8       mghi\tr3,-8");
+  COMPARE(mghi(r4, Operand(123)), "a74d007b       mghi\tr4,123");
+  // int16 limits.
+  COMPARE(mhi(r3, Operand(32767)), "a73c7fff       mhi\tr3,32767");
+  COMPARE(mhi(r4, Operand(-32768)), "a74c8000       mhi\tr4,-32768");
+  COMPARE(mghi(r5, Operand(32767)), "a75d7fff       mghi\tr5,32767");
+  COMPARE(mghi(r6, Operand(-32768)), "a76d8000       mghi\tr6,-32768");
+  // RIL-a format.
+  COMPARE(msfi(r4, Operand(100000)), "c241000186a0   msfi\tr4,100000");
+  COMPARE(msfi(r5, Operand(-100000)), "c251fffe7960   msfi\tr5,-100000");
+  COMPARE(msgfi(r6, Operand(70000)), "c26000011170   msgfi\tr6,70000");
+  COMPARE(msgfi(r7, Operand(-70000)), "c270fffeee90   msgfi\tr7,-70000");
+  // int32 limits.
+  COMPARE(msfi(r1, Operand(kMaxInt)), "c2117fffffff   msfi\tr1,2147483647");
+  COMPARE(msfi(r2, Operand(kMinInt)), "c22180000000   msfi\tr2,-2147483648");
+  COMPARE(msgfi(r1, Operand(kMaxInt)), "c2107fffffff   msgfi\tr1,2147483647");
+  COMPARE(msgfi(r2, Operand(kMinInt)), "c22080000000   msgfi\tr2,-2147483648");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, MulMemory) {
+  SET_UP();
+
+  // RX-a format.
+  COMPARE(ms(r1, MemOperand(r2, 100)), "71102064       ms\tr1,100(r2)");
+  COMPARE(ms(r3, MemOperand(r4, r5, 4095)),
+          "71345fff       ms\tr3,4095(r4,r5)");
+  COMPARE(mh(r1, MemOperand(r2, 6)), "4c102006       mh\tr1,6(r2)");
+  COMPARE(mh(r2, MemOperand(r3, r4, 100)), "4c234064       mh\tr2,100(r3,r4)");
+  COMPARE(m(r1, MemOperand(r2, 100)), "5c102064       m\tr1,100(r2)");
+  COMPARE(m(r3, MemOperand(r4, r5, 4095)), "5c345fff       m\tr3,4095(r4,r5)");
+  // RXY-a format.
+  COMPARE(msy(r1, MemOperand(r2, 4096)), "e31020000151   msy\tr1,4096(r2)");
+  COMPARE(msy(r4, MemOperand(r5, -8)), "e3405ff8ff51   msy\tr4,-8(r5)");
+  COMPARE(msg(r1, MemOperand(r2, 8)), "e3102008000c   msg\tr1,8(r2)");
+  COMPARE(msg(r2, MemOperand(r3, r4, -16)),
+          "e3234ff0ff0c   msg\tr2,-16(r3,r4)");
+  COMPARE(msgf(r5, MemOperand(r6, 16)), "e3506010001c   msgf\tr5,16(r6)");
+  COMPARE(msgf(r5, MemOperand(r6, r7, -8)),
+          "e3567ff8ff1c   msgf\tr5,-8(r6,r7)");
+  COMPARE(mhy(r3, MemOperand(r4, -2)), "e3304ffeff7c   mhy\tr3,-2(r4)");
+  COMPARE(mhy(r1, MemOperand(r2, r3, 4096)),
+          "e3123000017c   mhy\tr1,4096(r2,r3)");
+  COMPARE(ml(r1, MemOperand(r2, 8)), "e31020080096   ml\tr1,8(r2)");
+  COMPARE(ml(r3, MemOperand(r4, r5, -8)), "e3345ff8ff96   ml\tr3,-8(r4,r5)");
+  COMPARE(mlg(r1, MemOperand(r2, 8)), "e31020080086   mlg\tr1,8(r2)");
+  COMPARE(mlg(r3, MemOperand(r4, r5, -16)),
+          "e3345ff0ff86   mlg\tr3,-16(r4,r5)");
+  COMPARE(mg(r5, MemOperand(r6, 24)), "e35060180084   mg\tr5,24(r6)");
+  COMPARE(mg(r7, MemOperand(r8, r9, -8)), "e3789ff8ff84   mg\tr7,-8(r8,r9)");
+  COMPARE(mfy(r8, MemOperand(r9, -16)), "e3809ff0ff5c   mfy\tr8,-16(r9)");
+  COMPARE(mfy(r1, MemOperand(r2, r3, 16)), "e3123010005c   mfy\tr1,16(r2,r3)");
+  COMPARE(msc(r1, MemOperand(r3, 16)), "e31030100053   msc\tr1,16(r3)");
+  COMPARE(msc(r4, MemOperand(r6, -8)), "e3406ff8ff53   msc\tr4,-8(r6)");
+  COMPARE(msgc(r1, MemOperand(r3, -16)), "e3103ff0ff83   msgc\tr1,-16(r3)");
+  COMPARE(msgc(r7, MemOperand(r9, 24)), "e37090180083   msgc\tr7,24(r9)");
+  // 20-bit displacement limits.
+  COMPARE(msy(r1, MemOperand(r2, 524287)), "e3102fff7f51   msy\tr1,524287(r2)");
+  COMPARE(msy(r3, MemOperand(r4, -524288)),
+          "e33040008051   msy\tr3,-524288(r4)");
+  COMPARE(msg(r1, MemOperand(r2, 524287)), "e3102fff7f0c   msg\tr1,524287(r2)");
+  COMPARE(msg(r3, MemOperand(r4, -524288)),
+          "e3304000800c   msg\tr3,-524288(r4)");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, DivideRegister) {
+  SET_UP();
+
+  // RR format.
+  COMPARE(dr(r1, r2), "1d12           dr\tr1,r2");
+  COMPARE(dr(fp, ip), "1dbc           dr\tfp,ip");
+  COMPARE(dr(sp, r0), "1df0           dr\tsp,r0");
+  // RRE format.
+  COMPARE(dsgr(r1, r2), "b90d0012       dsgr\tr1,r2");
+  COMPARE(dsgr(sp, r0), "b90d00f0       dsgr\tsp,r0");
+  COMPARE(dsgfr(r5, r6), "b91d0056       dsgfr\tr5,r6");
+  COMPARE(dlr(r7, r8), "b9970078       dlr\tr7,r8");
+  COMPARE(dlgr(r9, r10), "b987009a       dlgr\tr9,r10");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, DivideMemory) {
+  SET_UP();
+
+  // RX-a format.
+  COMPARE(d(r1, MemOperand(r2, 100)), "5d102064       d\tr1,100(r2)");
+  COMPARE(d(r3, MemOperand(r4, r5, 4095)), "5d345fff       d\tr3,4095(r4,r5)");
+  // RXY-a format.
+  COMPARE(dsg(r1, MemOperand(r2, 8)), "e3102008000d   dsg\tr1,8(r2)");
+  COMPARE(dsg(r2, MemOperand(r3, r4, -16)),
+          "e3234ff0ff0d   dsg\tr2,-16(r3,r4)");
+  COMPARE(dsg(r4, MemOperand(r5, 4096)), "e3405000010d   dsg\tr4,4096(r5)");
+  COMPARE(dsgf(r5, MemOperand(r6, 16)), "e3506010001d   dsgf\tr5,16(r6)");
+  COMPARE(dsgf(r8, MemOperand(r9, r10, -24)),
+          "e389afe8ff1d   dsgf\tr8,-24(r9,r10)");
+  COMPARE(dl(r1, MemOperand(r2, 100)), "e31020640097   dl\tr1,100(r2)");
+  COMPARE(dl(r3, MemOperand(r4, r5, -8)), "e3345ff8ff97   dl\tr3,-8(r4,r5)");
+  COMPARE(dlg(r1, MemOperand(r2, 8)), "e31020080087   dlg\tr1,8(r2)");
+  COMPARE(dlg(r3, MemOperand(r4, r5, -16)),
+          "e3345ff0ff87   dlg\tr3,-16(r4,r5)");
+  // 20-bit displacement limits.
+  COMPARE(dsg(r1, MemOperand(r2, 524287)), "e3102fff7f0d   dsg\tr1,524287(r2)");
+  COMPARE(dsg(r3, MemOperand(r4, -524288)),
+          "e3304000800d   dsg\tr3,-524288(r4)");
+  COMPARE(dlg(r1, MemOperand(r2, 524287)), "e3102fff7f87   dlg\tr1,524287(r2)");
+  COMPARE(dlg(r3, MemOperand(r4, -524288)),
+          "e33040008087   dlg\tr3,-524288(r4)");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, HighWordAndCarry) {
+  SET_UP();
+
+  // RRF-a format.
+  COMPARE(ahhhr(r1, r2, r3), "b9c83012       ahhhr\tr1,r2,r3");
+  COMPARE(ahhlr(r4, r5, r6), "b9d86045       ahhlr\tr4,r5,r6");
+  COMPARE(shhhr(r7, r8, r9), "b9c99078       shhhr\tr7,r8,r9");
+  COMPARE(shhlr(r10, r9, r8), "b9d980a9       shhlr\tr10,r9,r8");
+  COMPARE(alhhhr(r1, r2, r3), "b9ca3012       alhhhr\tr1,r2,r3");
+  COMPARE(alhhlr(r4, r5, r6), "b9da6045       alhhlr\tr4,r5,r6");
+  COMPARE(slhhhr(r7, r8, r9), "b9cb9078       slhhhr\tr7,r8,r9");
+  COMPARE(slhhlr(r10, r9, r8), "b9db80a9       slhhlr\tr10,r9,r8");
+  // RIL-a format, int32 limits (signed immediate).
+  COMPARE(aih(r3, Operand(kMaxInt)), "cc387fffffff   aih\tr3,2147483647");
+  COMPARE(aih(r4, Operand(kMinInt)), "cc4880000000   aih\tr4,-2147483648");
+  COMPARE(alsih(r1, Operand(kMaxInt)), "cc1a7fffffff   alsih\tr1,2147483647");
+  COMPARE(alsih(r2, Operand(kMinInt)), "cc2a80000000   alsih\tr2,-2147483648");
+  COMPARE(alsihn(r1, Operand(kMaxInt)), "cc1b7fffffff   alsihn\tr1,2147483647");
+  COMPARE(alsihn(r2, Operand(kMinInt)),
+          "cc2b80000000   alsihn\tr2,-2147483648");
+  // RXY-a format (add/subtract logical with carry/borrow).
+  COMPARE(alc(r1, MemOperand(r2, 100)), "e31020640098   alc\tr1,100(r2)");
+  COMPARE(alc(r3, MemOperand(r4, r5, -8)), "e3345ff8ff98   alc\tr3,-8(r4,r5)");
+  COMPARE(alcg(r3, MemOperand(r4, r5, -16)),
+          "e3345ff0ff88   alcg\tr3,-16(r4,r5)");
+  COMPARE(slb(r1, MemOperand(r2, 100)), "e31020640099   slb\tr1,100(r2)");
+  COMPARE(slb(r5, MemOperand(r6, r7, 4096)),
+          "e35670000199   slb\tr5,4096(r6,r7)");
+  COMPARE(slbg(r3, MemOperand(r4, r5, -16)),
+          "e3345ff0ff89   slbg\tr3,-16(r4,r5)");
+  // 20-bit displacement limits.
+  COMPARE(alcg(r1, MemOperand(r2, 524287)),
+          "e3102fff7f88   alcg\tr1,524287(r2)");
+  COMPARE(slbg(r3, MemOperand(r4, -524288)),
+          "e33040008089   slbg\tr3,-524288(r4)");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, NegateAbs) {
+  SET_UP();
+
+  // RR format.
+  COMPARE(lpr(r3, r4), "1034           lpr\tr3,r4");
+  // RRE format.
+  COMPARE(lcgr(r1, r2), "b9030012       lcgr\tr1,r2");
+  COMPARE(lpgr(r3, r4), "b9000034       lpgr\tr3,r4");
+  COMPARE(lngr(r5, r6), "b9010056       lngr\tr5,r6");
+  COMPARE(ltgr(r7, r8), "b9020078       ltgr\tr7,r8");
+  COMPARE(lcgfr(r1, r2), "b9130012       lcgfr\tr1,r2");
+  COMPARE(lpgfr(r3, r4), "b9100034       lpgfr\tr3,r4");
+  COMPARE(lngfr(r5, r6), "b9110056       lngfr\tr5,r6");
+  COMPARE(ltgfr(r7, r8), "b9120078       ltgfr\tr7,r8");
+
+  VERIFY_RUN();
+}
+
+TEST_F(DisasmS390Test, ArithEdgeCases) {
+  SET_UP();
+
+  // RI-a format, int16 limits.
+  COMPARE(ahi(r1, Operand(32767)), "a71a7fff       ahi\tr1,32767");
+  COMPARE(ahi(r2, Operand(-32768)), "a72a8000       ahi\tr2,-32768");
+  COMPARE(aghi(r3, Operand(32767)), "a73b7fff       aghi\tr3,32767");
+  COMPARE(aghi(r4, Operand(-32768)), "a74b8000       aghi\tr4,-32768");
+  // RIL-a format, int32 limits.
+  COMPARE(afi(r1, Operand(kMaxInt)), "c2197fffffff   afi\tr1,2147483647");
+  COMPARE(afi(r2, Operand(kMinInt)), "c22980000000   afi\tr2,-2147483648");
+  COMPARE(agfi(r1, Operand(kMaxInt)), "c2187fffffff   agfi\tr1,2147483647");
+  COMPARE(agfi(r2, Operand(kMinInt)), "c22880000000   agfi\tr2,-2147483648");
+  // RIL-a format (logical immediate, printed unsigned).
+  COMPARE(alfi(r3, Operand(0)), "c23b00000000   alfi\tr3,0");
+  COMPARE(alfi(r1, Operand(kMaxInt)), "c21b7fffffff   alfi\tr1,2147483647");
+  COMPARE(algfi(r2, Operand(kMaxInt)), "c22a7fffffff   algfi\tr2,2147483647");
+  // RIE-d format, int16 limits.
+  COMPARE(ahik(r1, r2, Operand(32767)), "ec127fff00d8   ahik\tr1,r2,32767");
+  COMPARE(ahik(r3, r4, Operand(-32768)), "ec34800000d8   ahik\tr3,r4,-32768");
+  COMPARE(aghik(r1, r2, Operand(32767)), "ec127fff00d9   aghik\tr1,r2,32767");
+  COMPARE(aghik(r3, r4, Operand(-32768)), "ec34800000d9   aghik\tr3,r4,-32768");
+  COMPARE(alhsik(r1, r2, Operand(32767)), "ec127fff00da   alhsik\tr1,r2,32767");
+  COMPARE(alhsik(r3, r4, Operand(-32768)),
+          "ec34800000da   alhsik\tr3,r4,-32768");
+  COMPARE(alghsik(r1, r2, Operand(32767)),
+          "ec127fff00db   alghsik\tr1,r2,32767");
+  COMPARE(alghsik(r3, r4, Operand(-32768)),
+          "ec34800000db   alghsik\tr3,r4,-32768");
+  // SIY format, int8 limits.
+  COMPARE(asi(MemOperand(r1, 8), Operand(127)),
+          "eb7f1008006a   asi\t8(r1),127");
+  COMPARE(asi(MemOperand(r1, 8), Operand(-128)),
+          "eb801008006a   asi\t8(r1),-128");
+  COMPARE(agsi(MemOperand(r1, 8), Operand(127)),
+          "eb7f1008007a   agsi\t8(r1),127");
+  COMPARE(agsi(MemOperand(r1, 8), Operand(-128)),
+          "eb801008007a   agsi\t8(r1),-128");
+  COMPARE(alsi(MemOperand(r1, 8), Operand(127)),
+          "eb7f1008006e   alsi\t8(r1),127");
+  COMPARE(alsi(MemOperand(r1, 8), Operand(-128)),
+          "eb801008006e   alsi\t8(r1),-128");
+  COMPARE(algsi(MemOperand(r1, 8), Operand(127)),
+          "eb7f1008007e   algsi\t8(r1),127");
+  COMPARE(algsi(MemOperand(r1, 8), Operand(-128)),
+          "eb801008007e   algsi\t8(r1),-128");
+  // RXY-a format, displacement 4095 and the 20-bit limits.
+  COMPARE(ay(r1, MemOperand(r2, 4095)), "e3102fff005a   ay\tr1,4095(r2)");
+  COMPARE(ay(r1, MemOperand(r2, 524287)), "e3102fff7f5a   ay\tr1,524287(r2)");
+  COMPARE(ay(r3, MemOperand(r4, -524288)), "e3304000805a   ay\tr3,-524288(r4)");
+  // r0 as base with no index
+  COMPARE(ag(r1, MemOperand(r0, 100)), "e31000640008   ag\tr1,100(r0)");
+
+  VERIFY_RUN();
+}
+
 #undef SET_UP
 #undef COMPARE
 #undef EMIT_PENDING_LITERALS

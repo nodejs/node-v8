@@ -183,15 +183,25 @@ void innerCallFunctionOn(
   scope.allowCodeGenerationFromStrings();
 
   v8::MaybeLocal<v8::Value> maybeFunctionValue;
-  v8::Local<v8::Script> functionScript;
-  if (inspector
-          ->compileScript(scope.context(), "(" + expression + ")", String16())
-          .ToLocal(&functionScript)) {
+  if (throwOnSideEffect) {
     v8::MicrotasksScope microtasksScope(
-        scope.context(), throwOnSideEffect
-                             ? v8::MicrotasksScope::kDoNotRunMicrotasks
-                             : v8::MicrotasksScope::kRunMicrotasks);
-    maybeFunctionValue = functionScript->Run(scope.context());
+        scope.context(), v8::MicrotasksScope::kDoNotRunMicrotasks);
+    // Evaluate the declaration itself with side-effect checks and breaks
+    // disabled so callers cannot run side-effecting expressions before the
+    // returned function is invoked.
+    maybeFunctionValue = v8::debug::EvaluateGlobal(
+        inspector->isolate(),
+        toV8String(inspector->isolate(), "(" + expression + ")"),
+        v8::debug::EvaluateGlobalMode::kDisableBreaksAndThrowOnSideEffect);
+  } else {
+    v8::Local<v8::Script> functionScript;
+    if (inspector
+            ->compileScript(scope.context(), "(" + expression + ")", String16())
+            .ToLocal(&functionScript)) {
+      v8::MicrotasksScope microtasksScope(scope.context(),
+                                          v8::MicrotasksScope::kRunMicrotasks);
+      maybeFunctionValue = functionScript->Run(scope.context());
+    }
   }
   // Re-initialize after running client's code, as it could have destroyed
   // context or session.
@@ -721,9 +731,6 @@ Response V8RuntimeAgentImpl::runIfWaitingForDebugger() {
     m_debuggerBarrier.reset();
     return Response::Success();
   }
-  // TODO(chromium:1352175): the below is provisional until client-side changes
-  // land. The call should come through the barrier only once client properly
-  // communicates whether the session is waiting for debugger.
   m_inspector->client()->runIfWaitingForDebugger(m_session->contextGroupId());
   return Response::Success();
 }
@@ -962,9 +969,30 @@ void V8RuntimeAgentImpl::terminateExecution(
     return;
   }
   v8::HandleScope handles(m_inspector->isolate());
-  v8::Local<v8::Context> defaultContext =
-      m_inspector->client()->ensureDefaultContextInGroup(
+  v8::Local<v8::Context> defaultContext;
+  if (m_inspector->isolate()->InContext()) {
+    v8::Local<v8::Context> currentContext =
+        m_inspector->isolate()->GetCurrentContext();
+    if (m_inspector->contextGroupId(currentContext) ==
+        m_session->contextGroupId()) {
+      defaultContext = currentContext;
+    }
+  }
+  if (defaultContext.IsEmpty()) {
+    if (v8::debug::IsJavascriptExecutionAllowed(m_inspector->isolate())) {
+      defaultContext = m_inspector->client()->ensureDefaultContextInGroup(
           m_session->contextGroupId());
+    } else if (m_inspector->isolate()->InContext()) {
+      defaultContext = m_inspector->isolate()->GetCurrentContext();
+    } else {
+      m_inspector->forEachContext(m_session->contextGroupId(),
+                                  [&](InspectedContext* context) {
+                                    if (defaultContext.IsEmpty()) {
+                                      defaultContext = context->context();
+                                    }
+                                  });
+    }
+  }
 
   m_inspector->debugger()->terminateExecution(defaultContext,
                                               std::move(callback));
@@ -1046,7 +1074,7 @@ void V8RuntimeAgentImpl::bindingCallback(
   int contextGroupId = inspector->contextGroupId(contextId);
 
   String16 name =
-      toProtocolString(isolate, info.DataV2().As<v8::Value>().As<v8::String>());
+      toProtocolString(isolate, info.Data().As<v8::Value>().As<v8::String>());
   String16 payload = toProtocolString(isolate, info[0].As<v8::String>());
 
   inspector->forEachSession(
@@ -1252,7 +1280,7 @@ Response V8RuntimeAgentImpl::disable() {
   m_inspector->client()->endEnsureAllContextsInGroup(
       m_session->contextGroupId());
   if (m_session->debuggerAgent() && !m_session->debuggerAgent()->enabled()) {
-    m_session->debuggerAgent()->setAsyncCallStackDepth(0);
+    m_session->debuggerAgent()->setAsyncCallStackDepthImpl(0);
   }
   return Response::Success();
 }

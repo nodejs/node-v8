@@ -4,12 +4,18 @@
 
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "src/api/api-inl.h"
+#include "src/base/utils/random-number-generator.h"
 #include "src/codegen/compiler.h"
 #include "src/objects/contexts.h"
+#include "src/objects/field-index-inl.h"
 #include "src/objects/hash-table-inl.h"
+#include "src/objects/js-data-object-builder-inl.h"
 #include "src/objects/objects-inl.h"
 #include "src/objects/objects.h"
 #include "src/objects/string-set.h"
@@ -770,7 +776,8 @@ TEST_F(ObjectTest, ConstructorInstanceTypes) {
   DirectHandle<NativeContext> context = i_isolate()->native_context();
 
   DisallowGarbageCollection no_gc;
-  for (int i = 0; i < Context::NATIVE_CONTEXT_SLOTS; i++) {
+  for (int i = Context::LAST_EMBEDDER_DATA_INDEX + 1;
+       i < Context::NATIVE_CONTEXT_SLOTS; i++) {
     Tagged<Object> value = context->GetNoCell(i);
     if (!IsJSFunction(value)) continue;
     InstanceType instance_type =
@@ -948,7 +955,7 @@ TEST_F(ObjectTest, LookupIteratorWithStringLookupStartObject) {
   }
 
   const int non_existent_indices[] = {153, String::kMaxLength + 1};
-  for (size_t i = 0; i < arraysize(non_existent_indices); i++) {
+  for (size_t i = 0; i < std::size(non_existent_indices); i++) {
     // Various operations with indexed properties.
     LookupIterator it(ii, str, non_existent_indices[i]);
     CHECK(!it.IsFound());
@@ -1039,6 +1046,211 @@ TEST_F(ObjectTest, CorrectnessFuzzerSuppressionsFatalNoSecurityImpact) {
       RunJS("1n << (1n << 30n)"),
       "Fatal error with no security impact:\n# Aborting on invalid BigInt "
       "length");
+}
+
+TEST_F(ObjectTest, JSDataObjectBuilderTryBuildFastObject) {
+  v8::HandleScope scope(isolate());
+  i::Isolate* ii = i_isolate();
+  Factory* factory = ii->factory();
+
+  // 1. Out-of-object property map (`GetInObjectProperties() < property_count`)
+  // must bail out cleanly.
+  DirectHandle<JSObject> out_of_obj = Cast<JSObject>(v8::Utils::OpenHandle(
+      *RunJS("const out_of_obj = {a: 1}; out_of_obj.b = 2; out_of_obj")));
+  DirectHandle<Map> out_of_obj_map(out_of_obj->map(), ii);
+  CHECK(!out_of_obj_map->is_dictionary_map());
+  CHECK_EQ(2, out_of_obj_map->NumberOfOwnDescriptors());
+  CHECK_LT(out_of_obj_map->GetInObjectProperties(), 2);
+  CHECK(JSDataObjectBuilder::TryBuildFastObject(
+            ii, out_of_obj_map, 2,
+            JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+            [&](int) { return Smi::FromInt(1); })
+            .is_null());
+
+  // 2. Dictionary-elements map (`!IsFastElementsKind`) must bail out cleanly.
+  DirectHandle<JSObject> dict_elem = Cast<JSObject>(v8::Utils::OpenHandle(
+      *RunJS("const dict_elem = {a: 1}; dict_elem[999999] = 2; dict_elem")));
+  DirectHandle<Map> dict_elem_map(dict_elem->map(), ii);
+  CHECK(!dict_elem_map->is_dictionary_map());
+  CHECK(!IsFastElementsKind(dict_elem_map->elements_kind()));
+  CHECK_EQ(1, dict_elem_map->NumberOfOwnDescriptors());
+  CHECK(JSDataObjectBuilder::TryBuildFastObject(
+            ii, dict_elem_map, 1,
+            JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+            [&](int) { return Smi::FromInt(1); })
+            .is_null());
+
+  // 3. Valid fast in-object map succeeds (including Smi-in-Double folded
+  // mutable HeapNumber allocation) and bails out on representation mismatch.
+  DirectHandle<JSObject> tmpl = Cast<JSObject>(
+      v8::Utils::OpenHandle(*RunJS("({smi_prop: 1, double_prop: 1.5})")));
+  DirectHandle<Map> fast_map(tmpl->map(), ii);
+  CHECK_EQ(2, fast_map->NumberOfOwnDescriptors());
+  CHECK_GE(fast_map->GetInObjectProperties(), 2);
+
+  Handle<Object> fast_vals[2] = {handle(Smi::FromInt(7), ii),
+                                 handle(Smi::FromInt(42), ii)};
+  Handle<JSObject> built =
+      JSDataObjectBuilder::TryBuildFastObject(
+          ii, fast_map, 2,
+          JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+          [&](int index) { return *fast_vals[index]; })
+          .ToHandleChecked();
+  CHECK_EQ(*fast_map, built->map());
+  CHECK_EQ(7, Smi::ToInt(*Object::GetProperty(ii, built, v8_str(ii, "smi_prop"))
+                              .ToHandleChecked()));
+  CHECK_EQ(42.0, Object::NumberValue(
+                     *Object::GetProperty(ii, built, v8_str(ii, "double_prop"))
+                          .ToHandleChecked()));
+
+  Handle<Object> bad_vals[2] = {factory->NewHeapNumber(2.5),
+                                handle(Smi::FromInt(42), ii)};
+  CHECK(JSDataObjectBuilder::TryBuildFastObject(
+            ii, fast_map, 2,
+            JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+            [&](int index) { return *bad_vals[index]; })
+            .is_null());
+
+  // 4. kNormalHeapNumbers allocates a fresh mutable HeapNumber box instead of
+  // aliasing the input HeapNumber, whereas kHeapNumbersGuaranteedUniquelyOwned
+  // stores the uniquely owned input HeapNumber directly.
+  FieldIndex double_field_index =
+      FieldIndex::ForDescriptor(*fast_map, InternalIndex(1));
+  Handle<HeapNumber> input_hn = factory->NewHeapNumber(3.5);
+  Handle<Object> normal_vals[2] = {handle(Smi::FromInt(9), ii), input_hn};
+  Handle<JSObject> normal_built =
+      JSDataObjectBuilder::TryBuildFastObject(
+          ii, fast_map, 2, JSDataObjectBuilder::kNormalHeapNumbers,
+          [&](int index) { return *normal_vals[index]; })
+          .ToHandleChecked();
+  CHECK_EQ(*fast_map, normal_built->map());
+  Tagged<Object> stored_normal =
+      normal_built->RawFastPropertyAt(double_field_index);
+  CHECK(IsHeapNumber(stored_normal));
+  CHECK_NE(stored_normal, *input_hn);
+  CHECK_EQ(3.5, Cast<HeapNumber>(stored_normal)->value());
+
+  Handle<HeapNumber> owned_hn = factory->NewHeapNumber(6.25);
+  Handle<Object> owned_vals[2] = {handle(Smi::FromInt(11), ii), owned_hn};
+  Handle<JSObject> owned_built =
+      JSDataObjectBuilder::TryBuildFastObject(
+          ii, fast_map, 2,
+          JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+          [&](int index) { return *owned_vals[index]; })
+          .ToHandleChecked();
+  CHECK_EQ(*owned_hn, owned_built->RawFastPropertyAt(double_field_index));
+}
+
+namespace {
+
+void CheckObjectHasherSwissTableCollisions(
+    const char* name, const std::vector<Tagged<Object>>& keys) {
+  SCOPED_TRACE(name);
+  size_t collisions = 0;
+  struct CountingKeyEqual {
+    size_t* collisions;
+    bool operator()(Tagged<Object> a, Tagged<Object> b) const {
+      bool equal = Object::KeyEqualSafe{}(a, b);
+      if (!equal) ++(*collisions);
+      return equal;
+    }
+  };
+
+  absl::flat_hash_set<Tagged<Object>, Object::Hasher, CountingKeyEqual> set(
+      0, Object::Hasher{}, CountingKeyEqual{&collisions});
+
+  // Count unequal KeyEqual calls (hash collisions along the probe chain;
+  // counting only unequal comparisons ignores debug-mode self-checks in
+  // SwissTable::emplace_at). With a well-mixed hash this stays well below 1
+  // collision per operation; with H1 or H2 collapse it blows up to O(N^2).
+  for (Tagged<Object> key : keys) {
+    EXPECT_TRUE(set.insert(key).second);
+  }
+  EXPECT_LT(collisions, keys.size());
+
+  collisions = 0;
+  for (Tagged<Object> key : keys) {
+    EXPECT_TRUE(set.contains(key));
+  }
+  EXPECT_LT(collisions, keys.size());
+}
+
+std::vector<Tagged<Object>> MakeStridedTaggedObjects(Address base,
+                                                     Address stride,
+                                                     size_t count) {
+  std::vector<Tagged<Object>> keys;
+  keys.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    keys.push_back(Tagged<Object>(base + i * stride + kHeapObjectTag));
+  }
+  return keys;
+}
+
+}  // namespace
+
+TEST(Object, HasherSwissTableCollisions) {
+  // Regression test for https://crbug.com/598876207: Object::Hasher is used
+  // with Abseil SwissTable containers (e.g. KeyToValues in
+  // MarkTransitiveClosureLinear). Verify that inserting and looking up distinct
+  // tagged addresses across realistic layouts does not cause excessive
+  // collisions.
+  constexpr size_t kNumObjects = 4096;
+#ifdef V8_COMPRESS_POINTERS
+  constexpr Address kCageBase = Address{0x1234} << 32;
+#else
+  constexpr Address kCageBase = 0;
+#endif  // V8_COMPRESS_POINTERS
+  constexpr Address kBase = kCageBase + 0x00100000;
+
+  // 1. Tight kTaggedSize stride (e.g. small objects packed in a LAB).
+  CheckObjectHasherSwissTableCollisions(
+      "tagged_stride",
+      MakeStridedTaggedObjects(kBase, kTaggedSize, kNumObjects));
+
+  // 2. Dense intra-page 16-byte stride (varying only low-mid bits).
+  CheckObjectHasherSwissTableCollisions(
+      "dense_16b_stride", MakeStridedTaggedObjects(kBase, 16, kNumObjects));
+
+  // 3. Cross-page 256 KiB stride (identical low 18 bits, e.g. LargePages or
+  //    matching offsets across normal pages).
+  CheckObjectHasherSwissTableCollisions(
+      "cross_page_256k_stride",
+      MakeStridedTaggedObjects(kBase, Address{1} << 18, kNumObjects));
+
+  // 4. Pseudo-random aligned addresses spread across the 4 GiB range.
+  {
+    base::RandomNumberGenerator rng(42);
+    std::vector<uint64_t> samples =
+        rng.NextSample(uint64_t{1} << (32 - kTaggedSizeLog2), kNumObjects);
+    std::vector<Tagged<Object>> keys;
+    keys.reserve(kNumObjects);
+    for (uint64_t s : samples) {
+      keys.push_back(Tagged<Object>(
+          kCageBase + (static_cast<Address>(s) << kTaggedSizeLog2) +
+          kHeapObjectTag));
+    }
+    CheckObjectHasherSwissTableCollisions("random_4gb", keys);
+  }
+
+  // 5. Sequential Smis.
+  {
+    std::vector<Tagged<Object>> keys;
+    keys.reserve(kNumObjects);
+    for (size_t i = 0; i < kNumObjects; ++i) {
+      keys.push_back(Smi::FromInt(static_cast<int>(i)));
+    }
+    CheckObjectHasherSwissTableCollisions("sequential_smis", keys);
+  }
+
+#ifdef V8_COMPRESS_POINTERS
+  // Object::Hasher must remain consistent with TaggedImpl::operator==, which
+  // compares compressed Tagged_t values.
+  Object::Hasher hasher;
+  constexpr Address kLow = 0x12345679;
+  Tagged<Object> a(kLow);
+  Tagged<Object> b((Address{0x1} << 32) | kLow);
+  EXPECT_EQ(hasher(a), hasher(b));
+#endif  // V8_COMPRESS_POINTERS
 }
 
 }  // namespace internal

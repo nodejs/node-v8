@@ -6,7 +6,6 @@
 
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -17,9 +16,12 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 
+#include "experimental/redline/base/file_util.h"
 #include "experimental/redline/base/log.h"
+#include "experimental/redline/base/subprocess.h"
 #include "experimental/redline/base/time_util.h"
 
 namespace redline {
@@ -32,9 +34,8 @@ constexpr int kChildCtrlOut = 101;
 constexpr int kChildDataIn = 102;
 constexpr int kChildDataOut = 103;
 
-// Maximum size of a data channel (and thus of a script / of captured
-// output). Same value as Fuzzilli's REPRL_MAX_DATA_SIZE.
-constexpr size_t kMaxDataSize = size_t{16} << 20;
+// Maximum size of a data channel, script or captured output.
+constexpr size_t kMaxDataSize = ReprlChild::kMaxDataSize;
 
 // poll(2) takes an int number of milliseconds.
 constexpr uint64_t kMaxTimeoutUs = uint64_t{INT32_MAX} * 1000;
@@ -193,6 +194,12 @@ bool ReprlChild::Initialize(std::string* error) {
     return false;
   }
 
+  executable_path_ = AbsolutePath(options_.executable);
+  // Run each worker target in its own directory so files such as `v8.prof`
+  // stay out of the caller directory and do not race across workers.
+  if (!scratch_dir_.Create("redline-target", error)) {
+    return false;
+  }
   BuildArgv();
 
   for (const auto& [key, value] : options_.env) {
@@ -237,6 +244,7 @@ void ReprlChild::OnChildTerminated() {
   close(ctrl_in_);
   close(ctrl_out_);
   ctrl_in_ = ctrl_out_ = -1;
+  scratch_dir_.Clear();
 }
 
 void ReprlChild::Kill() {
@@ -254,7 +262,7 @@ void ReprlChild::Kill() {
 void ReprlChild::BuildArgv() {
   argv_storage_.clear();
   argv_.clear();
-  argv_storage_.push_back(options_.executable);
+  argv_storage_.push_back(executable_path_);
   for (const std::string& arg : CurrentArgs()) {
     argv_storage_.push_back(arg);
   }
@@ -284,10 +292,52 @@ void ReprlChild::Pin(bool pinned) {
 bool ReprlChild::Spawn(std::string* error) {
   // A new child gets new random flags, unless they are pinned. The first
   // child always gets them.
-  if (options_.random_args && (!pinned_ || total_spawns_ == 0)) {
+  const bool drew = options_.random_args && (!pinned_ || total_spawns_ == 0);
+  if (drew) {
     random_args_ = options_.random_args();
     execs_since_draw_ = 0;
     BuildArgv();
+  }
+  bool flag_failure = false;
+  const bool started = SpawnProcess(error, &flag_failure);
+  // Pinned flags already started a child. Thus a failed start with them is
+  // not a flag failure, and the child must keep them.
+  if (!drew || random_args_.empty() || (!started && !flag_failure)) {
+    return started;
+  }
+  if (started) {
+    if (options_.spawn_result) {
+      options_.spawn_result(random_args_, true);
+    }
+    return true;
+  }
+  // A random flag can stop d8 before the handshake. Start the child again
+  // with the fixed flags only, so that the worker does not stop.
+  REDLINE_WARN(kLog, "target did not start with random flags: %s",
+               error->c_str());
+  std::vector<std::string> failed_args = std::move(random_args_);
+  random_args_.clear();
+  execs_since_draw_ = 0;
+  BuildArgv();
+  if (!SpawnProcess(error, &flag_failure)) {
+    return false;
+  }
+  // The fixed flags start d8. Thus the random flags probably stopped it.
+  if (options_.spawn_result) {
+    options_.spawn_result(failed_args, false);
+  }
+  return true;
+}
+
+bool ReprlChild::SpawnProcess(std::string* error, bool* flag_failure) {
+  *flag_failure = false;
+  struct stat scratch_st{};
+  const bool have_scratch =
+      !scratch_dir_.path().empty() &&
+      lstat(scratch_dir_.path().c_str(), &scratch_st) == 0 &&
+      S_ISDIR(scratch_st.st_mode);
+  if (!have_scratch && !scratch_dir_.Create("redline-target", error)) {
+    return false;
   }
   int child_to_parent[2] = {-1, -1};
   int parent_to_child[2] = {-1, -1};
@@ -302,62 +352,31 @@ bool ReprlChild::Spawn(std::string* error) {
     return false;
   }
 
-  // posix_spawn uses vfork semantics on Linux, which is what makes
-  // respawning cheap. All descriptors we own are O_CLOEXEC, so only the
-  // explicitly dup2'ed ones survive the exec.
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, parent_to_child[0], kChildCtrlIn);
-  posix_spawn_file_actions_adddup2(&actions, child_to_parent[1], kChildCtrlOut);
-  posix_spawn_file_actions_adddup2(&actions, script_channel_->fd(),
-                                   kChildDataIn);
-  posix_spawn_file_actions_adddup2(&actions, fuzzout_channel_->fd(),
-                                   kChildDataOut);
-  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
-                                   O_RDONLY, 0);
-  if (stdout_channel_) {
-    posix_spawn_file_actions_adddup2(&actions, stdout_channel_->fd(),
-                                     STDOUT_FILENO);
-  } else {
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null",
-                                     O_WRONLY, 0);
-  }
-  if (stderr_channel_) {
-    posix_spawn_file_actions_adddup2(&actions, stderr_channel_->fd(),
-                                     STDERR_FILENO);
-  } else {
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
-                                     O_WRONLY, 0);
-  }
-
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  // Start the child with a clean signal mask and default dispositions
-  // (we ignore SIGPIPE ourselves, the child should not inherit that).
-  sigset_t empty_set;
-  sigemptyset(&empty_set);
-  posix_spawnattr_setsigmask(&attr, &empty_set);
-  sigset_t default_set;
-  sigemptyset(&default_set);
-  sigaddset(&default_set, SIGPIPE);
-  posix_spawnattr_setsigdefault(&attr, &default_set);
-  posix_spawnattr_setpgroup(&attr, 0);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK |
-                                      POSIX_SPAWN_SETSIGDEF |
-                                      POSIX_SPAWN_SETPGROUP);
+  // All descriptors we own use O_CLOEXEC, so only the explicit redirects
+  // survive `execve`. Use `SpawnProcessInDir` so `d8` runs in `scratch_dir_`
+  // without requiring `posix_spawn_file_actions_addchdir_np@GLIBC_2.29`.
+  const FdRedirect redirects[] = {
+      {parent_to_child[0], kChildCtrlIn},
+      {child_to_parent[1], kChildCtrlOut},
+      {script_channel_->fd(), kChildDataIn},
+      {fuzzout_channel_->fd(), kChildDataOut},
+      {-1, STDIN_FILENO},
+      {stdout_channel_ ? stdout_channel_->fd() : -1, STDOUT_FILENO},
+      {stderr_channel_ ? stderr_channel_->fd() : -1, STDERR_FILENO},
+  };
 
   pid_t pid = 0;
-  int rc =
-      posix_spawn(&pid, argv_[0], &actions, &attr, argv_.data(), envp_.data());
-  posix_spawn_file_actions_destroy(&actions);
-  posix_spawnattr_destroy(&attr);
+  const int rc = SpawnProcessInDir(
+      argv_[0], argv_.data(), envp_.data(), scratch_dir_.path().c_str(),
+      redirects, std::size(redirects), SignalReset::kPipeOnly, &pid);
   close(child_to_parent[1]);
   close(parent_to_child[0]);
 
   if (rc != 0) {
     close(child_to_parent[0]);
     close(parent_to_child[1]);
-    *error = StringPrintf("posix_spawn(%s) failed: %s", argv_[0], strerror(rc));
+    *error = StringPrintf("SpawnProcessInDir(%s) failed: %s", argv_[0],
+                          strerror(rc));
     return false;
   }
 
@@ -370,10 +389,7 @@ bool ReprlChild::Spawn(std::string* error) {
   // No core dumps from the target: with crashes being the point of the
   // exercise they would fill the disk. Doing this from the parent keeps
   // core dumps enabled for redline itself.
-  struct rlimit no_core = {0, 0};
-  if (prlimit(pid_, RLIMIT_CORE, &no_core, nullptr) != 0) {
-    REDLINE_WARN(kLog, "prlimit(RLIMIT_CORE) failed: %s", strerror(errno));
-  }
+  DisableCoreDumps(pid_);
 
   // HELO handshake.
   uint64_t startup_deadline = MonotonicNowUs() + options_.startup_timeout_us;
@@ -399,14 +415,16 @@ bool ReprlChild::Spawn(std::string* error) {
       output = std::string(stderr_channel_->Content());
     }
     Kill();
+    *flag_failure = true;
     *error = StringPrintf(
         "Did not receive HELO from target %s (%s). Is it built with "
-        "v8_redline=true? stderr: %s",
+        "v8_redline=true or v8_fuzzilli=true? stderr: %s",
         argv_[0], res == 0 ? "timeout" : "child exited", output.c_str());
     return false;
   }
   if (memcmp(helo, "HELO", 4) != 0) {
     Kill();
+    *flag_failure = true;
     *error = "Received invalid HELO message from target";
     return false;
   }
@@ -418,11 +436,19 @@ bool ReprlChild::Spawn(std::string* error) {
 
   // Detect targets that re-enable core dumps themselves.
   struct rlimit core_limit = {0, 0};
-  if (prlimit(pid_, RLIMIT_CORE, nullptr, &core_limit) == 0 &&
-      (core_limit.rlim_cur != 0 || core_limit.rlim_max != 0)) {
-    Kill();
-    *error = "Target raised RLIMIT_CORE; refusing to fuzz it";
-    return false;
+  if (prlimit(pid_, RLIMIT_CORE, nullptr, &core_limit) == 0) {
+    // DisableCoreDumps keeps the hard limit, and the kernel reads only the
+    // soft limit.
+    if (core_limit.rlim_cur > kNoCoreDumpLimit) {
+      Kill();
+      *error = "Target raised RLIMIT_CORE; refusing to fuzz it";
+      return false;
+    }
+    if (core_limit.rlim_cur != kNoCoreDumpLimit) {
+      // The target set its own limit of 0 at its start, for example an old
+      // sanitizer runtime. Set the limit again.
+      DisableCoreDumps(pid_);
+    }
   }
   return true;
 }

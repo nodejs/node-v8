@@ -2,9 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <atomic>
 #include <memory>
+#include <thread>  // NOLINT(build/c++11)
+#include <vector>
 
 #include "include/cppgc/allocation.h"
+#include "include/cppgc/cross-thread-persistent.h"
 #include "include/cppgc/explicit-management.h"
 #include "include/cppgc/garbage-collected.h"
 #include "include/cppgc/heap-consistency.h"
@@ -17,15 +21,22 @@
 #include "include/v8-local-handle.h"
 #include "include/v8-locker.h"
 #include "include/v8-object.h"
+#include "include/v8-template.h"
 #include "include/v8-traced-handle.h"
 #include "src/api/api-inl.h"
+#include "src/base/platform/semaphore.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/common/globals.h"
 #include "src/flags/flags.h"
+#include "src/heap/concurrent-marking.h"
 #include "src/heap/cppgc-internal/heap-object-header.h"
+#include "src/heap/cppgc-internal/heap-page.h"
 #include "src/heap/cppgc-internal/sweeper.h"
 #include "src/heap/cppgc-js/cpp-heap.h"
 #include "src/heap/gc-tracer-inl.h"
 #include "src/heap/heap-controller.h"
+#include "src/heap/marking-barrier.h"
+#include "src/heap/safepoint.h"
 #include "src/objects/objects-inl.h"
 #include "test/unittests/heap/cppgc-js/unified-heap-utils.h"
 #include "test/unittests/heap/heap-utils.h"
@@ -174,7 +185,7 @@ using UnifiedHeapTestWithAllocationBeforeConfigureHeap = WithUnifiedHeap<  //
 TEST_F(UnifiedHeapTestWithAllocationBeforeConfigureHeap,
        AllocationBeforeConfigureHeap) {
   auto& js_heap = *isolate()->heap();
-  auto& cpp_heap = *CppHeap::From(isolate()->heap()->cpp_heap());
+  auto& cpp_heap = *isolate()->heap()->cpp_heap();
   auto weak_holder = std::move(weak_holder_);
   {
     InvokeMajorGC();
@@ -371,6 +382,52 @@ TEST_F(UnifiedHeapWithCustomSpaceTest, CollectCustomSpaceStatisticsAtLastGC) {
   }
   EXPECT_EQ(4u, StatisticsReceiver::num_calls_);
 }
+
+#if defined(V8_HOST_ARCH_64_BIT)
+TEST_F(UnifiedHeapWithCustomSpaceTest,
+       CollectCustomSpaceStatisticsAtLastGCOver2GB) {
+  StatisticsReceiver::num_calls_ = 0;
+
+  // Allocate enough objects to span at least two pages in CustomSpaceForTest,
+  // then set per-page live byte counts via SetAllocatedBytesAtLastGC() so we
+  // can test >= 2 GiB and >= 4 GiB sums without allocating gigabytes of RAM.
+  auto* space =
+      cpp_heap().raw_heap().CustomSpace(cppgc::CustomSpaceForTest::kSpaceIndex);
+  std::vector<cppgc::Persistent<GCed>> live_objs;
+  while (space->size() < 2) {
+    live_objs.emplace_back(
+        cppgc::MakeGarbageCollected<GCed>(allocation_handle()));
+  }
+  CollectGarbageWithoutEmbedderStack(cppgc::Heap::SweepingType::kAtomic);
+  ASSERT_GE(space->size(), 2u);
+
+  for (auto* page : *space) {
+    cppgc::internal::NormalPage::From(page)->SetAllocatedBytesAtLastGC(0);
+  }
+  auto it = space->begin();
+  auto* page0 = cppgc::internal::NormalPage::From(*it++);
+  auto* page1 = cppgc::internal::NormalPage::From(*it);
+
+  // Sum in [2 GiB, 4 GiB): reproduces 32-bit signed int sign-extension.
+  constexpr size_t k1GB = size_t{1} * GB;
+  page0->SetAllocatedBytesAtLastGC(k1GB);
+  page1->SetAllocatedBytesAtLastGC(k1GB + KB);
+  cpp_heap().CollectCustomSpaceStatisticsAtLastGC(
+      {cppgc::CustomSpaceForTest::kSpaceIndex},
+      std::make_unique<StatisticsReceiver>(
+          cppgc::CustomSpaceForTest::kSpaceIndex, 2 * k1GB + KB));
+  EXPECT_EQ(1u, StatisticsReceiver::num_calls_);
+
+  // Sum >= 4 GiB: reproduces 32-bit wrap-around modulo 4 GiB.
+  page0->SetAllocatedBytesAtLastGC(2 * k1GB);
+  page1->SetAllocatedBytesAtLastGC(2 * k1GB + KB);
+  cpp_heap().CollectCustomSpaceStatisticsAtLastGC(
+      {cppgc::CustomSpaceForTest::kSpaceIndex},
+      std::make_unique<StatisticsReceiver>(
+          cppgc::CustomSpaceForTest::kSpaceIndex, 4 * k1GB + KB));
+  EXPECT_EQ(2u, StatisticsReceiver::num_calls_);
+}
+#endif  // defined(V8_HOST_ARCH_64_BIT)
 
 namespace {
 
@@ -792,44 +849,6 @@ TEST_F(UnifiedHeapTest, WrapperWithTracedReferenceData) {
   }
 }
 
-TEST_F(UnifiedHeapTest, CppgcSweepingDuringMinorV8Sweeping) {
-  if (!v8_flags.minor_ms) return;
-  if (v8_flags.single_generation) return;
-  // Heap verification finalizes sweeping in the atomic pause.
-  if (v8_flags.verify_heap) return;
-  bool single_threaded_gc_flag = v8_flags.single_threaded_gc;
-  // Single threaded gc force non-concurrent sweeping in cppgc, which makes
-  // CppHeap bail out of `FinishSweepingIfOutOfWork`.
-  v8_flags.single_threaded_gc.Set(true);
-  ManualGCScope manual_gc(isolate());
-  Heap* heap = isolate()->heap();
-  CppHeap* cppheap = CppHeap::From(heap->cpp_heap());
-  cppheap->UpdateGCCapabilitiesFromFlagsForTesting();
-  heap->CollectGarbage(AllocationSpace::OLD_SPACE,
-                       GarbageCollectionReason::kTesting,
-                       GCCallbackFlags::kNoGCCallbackFlags);
-  CHECK(heap->sweeping_in_progress());
-  CHECK(cppheap->sweeper().IsSweepingInProgress());
-  heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only,
-                                CompleteSweepingReason::kTesting);
-  CHECK(!heap->sweeping_in_progress());
-  CHECK(cppheap->sweeper().IsSweepingInProgress());
-  heap->CollectGarbage(AllocationSpace::NEW_SPACE,
-                       GarbageCollectionReason::kTesting,
-                       GCCallbackFlags::kNoGCCallbackFlags);
-  CHECK(!heap->major_sweeping_in_progress());
-  CHECK(heap->minor_sweeping_in_progress());
-  CHECK(cppheap->sweeper().IsSweepingInProgress());
-  cppheap->sweeper().FinishIfRunning();
-  CHECK(!heap->major_sweeping_in_progress());
-  CHECK(heap->minor_sweeping_in_progress());
-  CHECK(!cppheap->sweeper().IsSweepingInProgress());
-  heap->EnsureSweepingCompleted(
-      Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
-      CompleteSweepingReason::kTesting);
-  v8_flags.single_threaded_gc.Set(single_threaded_gc_flag);
-}
-
 #ifdef V8_ENABLE_ALLOCATION_TIMEOUT
 struct RandomGCIntervalTestSetter {
   RandomGCIntervalTestSetter() {
@@ -845,7 +864,7 @@ struct UnifiedHeapTestWithRandomGCInterval : RandomGCIntervalTestSetter,
 TEST_F(UnifiedHeapTestWithRandomGCInterval, AllocationTimeout) {
   if (v8_flags.stress_incremental_marking) return;
   if (v8_flags.stress_concurrent_allocation) return;
-  auto& cpp_heap = *CppHeap::From(isolate()->heap()->cpp_heap());
+  auto& cpp_heap = *isolate()->heap()->cpp_heap();
   auto& allocator = cpp_heap.object_allocator();
   const int initial_allocation_timeout =
       allocator.get_allocation_timeout_for_testing();
@@ -899,7 +918,7 @@ class ThreadUsingV8Locker final : public v8::base::Thread {
 
 TEST_F(UnifiedHeapMinimalTest, UsingV8Locker) {
   Isolate* isolate = reinterpret_cast<Isolate*>(v8_isolate());
-  i::CppHeap* cpp_heap = i::CppHeap::From(isolate->heap()->cpp_heap());
+  i::CppHeap* cpp_heap = isolate->heap()->cpp_heap();
   // The use of v8::Locker in this test should suppress DCHECKs and CHECKS
   // that enforce that the current thread is the creation thread of the heap
   // or of a persistent.
@@ -993,5 +1012,124 @@ TEST_F(UnifiedHeapTest, TriggerGCWithNoIncrementalMarking) {
       << "GC should have been triggered when allocation limits are reached "
          "even without incremental marking";
 }
+
+TEST_F(UnifiedHeapTest,
+       CollectAllAvailableGarbageWithConcurrentCrossThreadPersistents) {
+  auto* wrappable = cppgc::MakeGarbageCollected<Wrappable>(allocation_handle());
+  cppgc::subtle::CrossThreadPersistent<Wrappable> seed(wrappable);
+
+  v8::base::Semaphore started(0);
+  std::atomic<bool> stop{false};
+  std::thread mutator([&seed, &started, &stop] {
+    constexpr size_t kBatchSize = 512;
+    std::vector<cppgc::subtle::CrossThreadPersistent<Wrappable>> batch;
+    batch.reserve(kBatchSize);
+    started.Signal();
+    while (!stop.load(std::memory_order_relaxed)) {
+      batch.assign(kBatchSize, seed);
+      batch.clear();
+    }
+  });
+
+  started.Wait();
+  for (int i = 0; i < 5; ++i) {
+    InvokeMemoryReducingMajorGCs();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  mutator.join();
+}
+
+#if defined(V8_COMPRESS_POINTERS) && defined(V8_ENABLE_TEST_ONLY_SYNC_POINTS)
+TEST_F(UnifiedHeapTest, ClearCppHeapPointerFieldDuringConcurrentMarking) {
+  if (!v8_flags.incremental_marking || !v8_flags.concurrent_marking ||
+      (v8_flags.single_threaded_gc_in_background &&
+       heap()->isolate()->EfficiencyModeEnabled())) {
+    return;
+  }
+
+  static constexpr base::TimeDelta kTimeout = base::TimeDelta::FromSeconds(10);
+  static constexpr std::string_view kSyncPoint =
+      "VisitCppHeapPointer_AfterLoadHandle";
+
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+
+  cppgc::Persistent<Wrappable> wrappable(
+      cppgc::MakeGarbageCollected<Wrappable>(allocation_handle()));
+
+  v8::Local<v8::ObjectTemplate> templ = v8::ObjectTemplate::New(isolate);
+  templ->SetInternalFieldCount(1);
+
+  v8::Global<v8::Object> holder;
+  v8::Global<v8::Object> weak_obj;
+  v8::Local<v8::Value> zero = v8::Integer::New(isolate, 0);
+  {
+    v8::HandleScope inner_scope(isolate);
+    v8::Local<v8::Object> h = templ->NewInstance(context).ToLocalChecked();
+    v8::Local<v8::Object> obj = templ->NewInstance(context).ToLocalChecked();
+    h->SetInternalField(0, obj);
+    holder.Reset(isolate, h);
+    weak_obj.Reset(isolate, obj);
+    weak_obj.SetWeak();
+  }
+
+  auto* sync_points = base::SynchronizationPointSupport::Get();
+
+  // Test both clearing (H1 -> null) and clearing followed by re-populating
+  // (H1 -> null -> H2) while the concurrent marker is paused between loading
+  // the handle and calling CppHeapPointerTable::Mark().
+  for (bool repopulate : {false, true}) {
+    if (heap()->incremental_marking()->IsMarking()) {
+      CollectGarbageWithoutEmbedderStack(cppgc::Heap::SweepingType::kAtomic);
+    }
+
+    {
+      v8::HandleScope inner_scope(isolate);
+      weak_obj.Get(isolate)->SetPointerInInternalField(0, wrappable.Get(),
+                                                       kTagForTesting);
+      // Detach weak_obj from holder so StartIncrementalMarking +
+      // JoinJobForTesting() marks all other objects (including holder) while
+      // leaving weak_obj white.
+      holder.Get(isolate)->SetInternalField(0, zero);
+    }
+
+    heap()->StartIncrementalMarking(GCFlag::kNoFlags,
+                                    GarbageCollectionReason::kTesting);
+    heap()->concurrent_marking()->JoinJobForTesting();
+
+    sync_points->RequestBlockAt(std::string(kSyncPoint), kTimeout);
+
+    // Re-attach weak_obj to the black holder to push only weak_obj onto the
+    // marking worklist and schedule concurrent marking to visit it.
+    {
+      v8::HandleScope inner_scope(isolate);
+      holder.Get(isolate)->SetInternalField(0, weak_obj.Get(isolate));
+    }
+    {
+      SafepointScope safepoint_scope(heap()->isolate(),
+                                     kGlobalSafepointForSharedSpaceIsolate);
+      MarkingBarrier::PublishAll(heap());
+    }
+    heap()->concurrent_marking()->RescheduleJobIfNeeded();
+
+    ASSERT_TRUE(sync_points->WaitUntilBlocked(kSyncPoint, kTimeout));
+
+    {
+      v8::HandleScope inner_scope(isolate);
+      v8::Local<v8::Object> obj = weak_obj.Get(isolate);
+      obj->SetInternalField(0, zero);
+      if (repopulate) {
+        obj->SetPointerInInternalField(0, wrappable.Get(), kTagForTesting);
+      }
+    }
+
+    ASSERT_TRUE(sync_points->Resume(kSyncPoint));
+
+    CollectGarbageWithoutEmbedderStack(cppgc::Heap::SweepingType::kAtomic);
+  }
+}
+#endif  // defined(V8_COMPRESS_POINTERS) &&
+        // defined(V8_ENABLE_TEST_ONLY_SYNC_POINTS)
 
 }  // namespace v8::internal

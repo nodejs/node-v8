@@ -18,8 +18,6 @@ namespace internal {
 namespace compiler {
 namespace gap_resolver_unittest {
 
-const auto GetRegConfig = RegisterConfiguration::Default;
-
 // Fragments the given FP operand into an equivalent set of FP operands to
 // simplify ParallelMove equivalence testing.
 void GetCanonicalOperands(const InstructionOperand& op,
@@ -28,9 +26,9 @@ void GetCanonicalOperands(const InstructionOperand& op,
   CHECK(op.IsFPLocationOperand());
   const LocationOperand& loc = LocationOperand::cast(op);
   MachineRepresentation rep = loc.representation();
-  int base = -1;
-  int aliases = GetRegConfig()->GetAliases(
-      rep, 0, MachineRepresentation::kFloat32, &base);
+  int aliases = static_cast<int>(
+      RegisterConfiguration::GetAliases(rep, 0, MachineRepresentation::kFloat32)
+          .size());
   CHECK_LT(0, aliases);
   CHECK_GE(4, aliases);
   int index = -1;
@@ -308,6 +306,7 @@ class MoveInterpreter : public GapResolver::Assembler {
   }
   void AssembleMove(InstructionOperand* source,
                     InstructionOperand* destination) override {
+    CHECK(!source->EqualsCanonicalized(*destination));
     ParallelMove* moves = zone_->New<ParallelMove>(zone_);
     moves->AddMove(*source, *destination);
     state_.ExecuteInParallel(moves);
@@ -727,6 +726,32 @@ TEST_F(GapResolverTest, ComplexParallelMoves) {
           f64_slot, s128_reg   // -
       };
       RunTest(pmc.Create(moves), zone());
+    }
+    // A narrowing stack self-move alongside an overwrite of its dead upper
+    // slots must resolve cleanly as a no-op for the self-move.
+    {
+      const int kSimd256Slots =
+          ElementSizeInPointers(MachineRepresentation::kSimd256);
+      const int kSimd128Slots =
+          ElementSizeInPointers(MachineRepresentation::kSimd128);
+      const int top = kSimd256Slots + 3;
+      auto s256_slot = AllocatedOperand(LocationOperand::STACK_SLOT,
+                                        MachineRepresentation::kSimd256, top);
+      auto s128_slot = AllocatedOperand(LocationOperand::STACK_SLOT,
+                                        MachineRepresentation::kSimd128, top);
+      auto upper_slot =
+          AllocatedOperand(LocationOperand::STACK_SLOT,
+                           MachineRepresentation::kWord64, top - kSimd128Slots);
+      auto r0 = AllocatedOperand(LocationOperand::REGISTER,
+                                 MachineRepresentation::kWord64, 0);
+      std::vector<InstructionOperand> moves = {
+          s128_slot, s256_slot,  // s128_slot <- s256_slot
+          upper_slot, r0         // upper_slot <- r0
+      };
+      ParallelMove* pm = pmc.Create(moves);
+      CHECK_EQ(2u, pm->size());
+      RunTest(pm, zone());
+      CHECK_EQ(1u, pm->size());
     }
   }
 }

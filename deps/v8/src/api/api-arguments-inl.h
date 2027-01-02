@@ -80,6 +80,17 @@ DirectHandle<JSObject> PropertyCallbackArguments::holder() const {
   ExternalCallbackScope call_scope(ISOLATE, FUNCTION_ADDR(F),                  \
                                    EXCEPTION_CONTEXT, &callback_info);
 
+#define PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(   \
+    ISOLATE, F, API_RETURN_TYPE, EXCEPTION_CONTEXT)            \
+  if (ISOLATE->should_check_side_effects()) {                  \
+    ISOLATE->debug()->FailSideEffectCheckForInterceptor();     \
+    return {};                                                 \
+  }                                                            \
+  const PropertyCallbackInfo<API_RETURN_TYPE>& callback_info = \
+      GetPropertyCallbackInfo<API_RETURN_TYPE>();              \
+  ExternalCallbackScope call_scope(ISOLATE, FUNCTION_ADDR(F),  \
+                                   EXCEPTION_CONTEXT, &callback_info);
+
 template <typename ArgT>
 FunctionCallbackArguments::FunctionCallbackArguments(
     Isolate* isolate, Tagged<FunctionTemplateInfo> target,
@@ -250,7 +261,7 @@ PropertyCallbackArguments::~PropertyCallbackArguments() {
 
 Maybe<InterceptorResult> PropertyCallbackArguments::GetBooleanReturnValue(
     Isolate* isolate, v8::Intercepted intercepted,
-    const char* callback_kind_for_error_message, bool ignore_return_value) {
+    const char* callback_kind_for_error_message) {
   if (isolate->has_exception()) {
     // TODO(ishell, 328490288): fix Node.js which has Setter/Definer
     // interceptor callbacks not returning v8::Intercepted::kYes on exceptions.
@@ -270,8 +281,6 @@ Maybe<InterceptorResult> PropertyCallbackArguments::GetBooleanReturnValue(
   }
   DCHECK_EQ(intercepted, v8::Intercepted::kYes);
   AcceptSideEffects();
-
-  if (ignore_return_value) return Just(InterceptorResult::kTrue);
 
   bool result = IsTrue(*GetReturnValue<Boolean>());
   return Just(result ? InterceptorResult::kTrue : InterceptorResult::kFalse);
@@ -354,12 +363,10 @@ v8::Intercepted PropertyCallbackArguments::CallNamedSetter(
   set_property_key(*name);
   slot_at(kCallbackInfoIndex).store(*interceptor);
   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
-  NamedPropertySetterCallbackV2 f =
-      reinterpret_cast<NamedPropertySetterCallbackV2>(
-          interceptor->named_setter(isolate));
-  DirectHandle<InterceptorInfo> has_side_effects;
-  PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, has_side_effects,
-                                    ExceptionContext::kNamedSetter);
+  NamedPropertySetterCallback f = reinterpret_cast<NamedPropertySetterCallback>(
+      interceptor->named_setter(isolate));
+  PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(
+      isolate, f, v8::Boolean, ExceptionContext::kNamedSetter);
   v8::Intercepted intercepted =
       f(v8::Utils::ToLocal(name), v8::Utils::ToLocal(value), callback_info);
   return intercepted;
@@ -374,12 +381,11 @@ v8::Intercepted PropertyCallbackArguments::CallNamedDefiner(
   set_property_key(*name);
   slot_at(kCallbackInfoIndex).store(*interceptor);
   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
-  NamedPropertyDefinerCallbackV2 f =
-      reinterpret_cast<NamedPropertyDefinerCallbackV2>(
+  NamedPropertyDefinerCallback f =
+      reinterpret_cast<NamedPropertyDefinerCallback>(
           interceptor->named_definer(isolate));
-  DirectHandle<InterceptorInfo> has_side_effects;
-  PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, has_side_effects,
-                                    ExceptionContext::kNamedDefiner);
+  PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(
+      isolate, f, v8::Boolean, ExceptionContext::kNamedDefiner);
   v8::Intercepted intercepted =
       f(v8::Utils::ToLocal(name), desc, callback_info);
   return intercepted;
@@ -397,9 +403,8 @@ v8::Intercepted PropertyCallbackArguments::CallNamedDeleter(
   NamedPropertyDeleterCallback f =
       reinterpret_cast<NamedPropertyDeleterCallback>(
           interceptor->named_deleter(isolate));
-  DirectHandle<InterceptorInfo> has_side_effects;
-  PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, has_side_effects,
-                                    ExceptionContext::kNamedDeleter);
+  PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(
+      isolate, f, v8::Boolean, ExceptionContext::kNamedDeleter);
   v8::Intercepted intercepted = f(v8::Utils::ToLocal(name), callback_info);
   return intercepted;
 }
@@ -486,9 +491,8 @@ v8::Intercepted PropertyCallbackArguments::CallIndexedSetter(
   IndexedPropertySetterCallback f =
       reinterpret_cast<IndexedPropertySetterCallback>(
           interceptor->indexed_setter(isolate));
-  DirectHandle<InterceptorInfo> has_side_effects;
-  PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, has_side_effects,
-                                    ExceptionContext::kIndexedSetter);
+  PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(
+      isolate, f, v8::Boolean, ExceptionContext::kIndexedSetter);
   v8::Intercepted intercepted =
       f(index, v8::Utils::ToLocal(value), callback_info);
   return intercepted;
@@ -506,9 +510,8 @@ v8::Intercepted PropertyCallbackArguments::CallIndexedDefiner(
   IndexedPropertyDefinerCallback f =
       reinterpret_cast<IndexedPropertyDefinerCallback>(
           interceptor->indexed_definer(isolate));
-  DirectHandle<InterceptorInfo> has_side_effects;
-  PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, has_side_effects,
-                                    ExceptionContext::kIndexedDefiner);
+  PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(
+      isolate, f, v8::Boolean, ExceptionContext::kIndexedDefiner);
   v8::Intercepted intercepted = f(index, desc, callback_info);
   return intercepted;
 }
@@ -525,8 +528,8 @@ v8::Intercepted PropertyCallbackArguments::CallIndexedDeleter(
   IndexedPropertyDeleterCallback f =
       reinterpret_cast<IndexedPropertyDeleterCallback>(
           interceptor->indexed_deleter(isolate));
-  PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, interceptor,
-                                    ExceptionContext::kIndexedDeleter);
+  PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS(
+      isolate, f, v8::Boolean, ExceptionContext::kIndexedDeleter);
   v8::Intercepted intercepted = f(index, callback_info);
   return intercepted;
 }
@@ -634,38 +637,19 @@ bool PropertyCallbackArguments::CallAccessorSetter(
   set_property_key(*name);
   slot_at(kCallbackInfoIndex).store(*accessor_info);
   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
-  // The actual type of setter callback is either
-  // v8::AccessorNameSetterCallback or
-  // i::Accessors::AccessorNameBooleanSetterCallback, depending on whether the
-  // AccessorInfo was created by the API or internally (see accessors.cc).
-  // Here we handle both cases using the AccessorNameSetterCallback signature
-  // and checking whether the returned result is set to default value
-  // (the undefined value).
-  AccessorNameSetterCallbackV2 f =
-      reinterpret_cast<AccessorNameSetterCallbackV2>(
-          accessor_info->setter(isolate));
+  AccessorNameSetterCallback f = reinterpret_cast<AccessorNameSetterCallback>(
+      accessor_info->setter(isolate));
   PREPARE_CALLBACK_INFO_ACCESSOR(isolate, f, v8::Boolean, accessor_info,
                                  holder(), ACCESSOR_SETTER,
                                  ExceptionContext::kAttributeSet);
   f(v8::Utils::ToLocal(name), v8::Utils::ToLocal(value), callback_info);
-  // Historically, in case of v8::AccessorNameSetterCallback it wasn't allowed
-  // to set the result and not setting the result was treated as successful
-  // execution.
-  // During interceptors Api refactoring it was temporarily allowed to call
-  // v8::ReturnValue<void>::Set[NonEmpty](Local<S>) and the result was just
-  // converted to v8::Boolean which was then treated as a result of [[Set]].
-  // In case of AccessorNameBooleanSetterCallback, the result is always
-  // set to v8::Boolean or an exception is be thrown (in which case the
-  // result is ignored anyway). So, regardless of whether the signature was
-  // v8::AccessorNameSetterCallback or AccessorNameBooleanSetterCallback
-  // the result is guaranteed to be v8::Boolean value indicating success or
-  // failure.
   DirectHandle<Boolean> result = GetReturnValue<Boolean>();
   return IsTrue(*result);
 }
 
 #undef PREPARE_CALLBACK_INFO_ACCESSOR
 #undef PREPARE_CALLBACK_INFO_INTERCEPTOR
+#undef PREPARE_CALLBACK_INFO_INTERCEPTOR_WITH_SIDE_EFFECTS
 
 }  // namespace internal
 }  // namespace v8

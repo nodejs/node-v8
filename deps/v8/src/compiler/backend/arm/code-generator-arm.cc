@@ -943,7 +943,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         pc_offset = __ CallCFunction(func, num_parameters,
                                      set_isolate_data_slots, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -976,7 +976,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       DCHECK_EQ(LeaveCC, i.OutputSBit());
       break;
     case kArchBinarySearchSwitch:
-      AssembleArchBinarySearchSwitch(instr);
+      AssembleArchBinarySearchSwitch(i.InputRegister(0), instr);
       break;
     case kArchTableSwitch:
       AssembleArchTableSwitch(instr);
@@ -1055,15 +1055,17 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
 
       Register lhs_register = sp;
       uint32_t offset;
+      Condition cmp_cond = al;
 
       if (ShouldApplyOffsetToStackCheck(instr, &offset)) {
         lhs_register = i.TempRegister(0);
-        __ sub(lhs_register, sp, Operand(offset));
+        __ sub(lhs_register, sp, Operand(offset), SetCC);
+        cmp_cond = hs;
       }
 
       constexpr size_t kValueIndex = 0;
       DCHECK(instr->InputAt(kValueIndex)->IsRegister());
-      __ cmp(lhs_register, i.InputRegister(kValueIndex));
+      __ cmp(lhs_register, i.InputRegister(kValueIndex), cmp_cond);
       break;
     }
     case kArchStackCheckOffset:
@@ -1116,8 +1118,18 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (mode > RecordWriteMode::kValueIsPointer) {
         __ JumpIfSmi(value, ool->exit());
       }
-      __ CheckPageFlag(object, MemoryChunk::kPointersFromHereAreInterestingMask,
-                       ne, ool->entry());
+      if (mode == RecordWriteMode::kValueIsMap) {
+        // Maps are never allocated in the young generation, so storing a map
+        // never requires the generational barrier. The barrier is thus only
+        // needed while marking. Checking the marking flag instead of the page
+        // flags of the host object avoids jumping to the out-of-line code for
+        // each map store into an old object.
+        __ JumpIfMarking(ool->entry());
+      } else {
+        __ CheckPageFlag(object,
+                         MemoryChunk::kPointersFromHereAreInterestingMask, ne,
+                         ool->entry());
+      }
       __ bind(ool->exit());
       break;
     }
@@ -3874,17 +3886,6 @@ void CodeGenerator::AssembleArchConditionalTrap(Instruction* instr,
 void CodeGenerator::AssembleArchConditionalBranch(Instruction* instr,
                                                   BranchInfo* branch) {
   UNREACHABLE();
-}
-
-void CodeGenerator::AssembleArchBinarySearchSwitch(Instruction* instr) {
-  ArmOperandConverter i(this, instr);
-  Register input = i.InputRegister(0);
-  std::vector<std::pair<int32_t, Label*>> cases;
-  for (size_t index = 2; index < instr->InputCount(); index += 2) {
-    cases.push_back({i.InputInt32(index + 0), GetLabel(i.InputRpo(index + 1))});
-  }
-  AssembleArchBinarySearchSwitchRange(input, i.InputRpo(1), cases.data(),
-                                      cases.data() + cases.size());
 }
 
 void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {

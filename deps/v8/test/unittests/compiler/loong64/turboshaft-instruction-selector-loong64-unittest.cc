@@ -1758,6 +1758,66 @@ TEST_F(TurboshaftInstructionSelectorTest, LoadAndShiftRight) {
   }
 }
 
+TEST_F(TurboshaftInstructionSelectorTest, LoadSmiAndUntag) {
+  // A Smi field is loaded as a tagged value, cast to a word and shifted.
+  auto untag = [](StreamBuilder& m, int32_t index) {
+    OpIndex load = m.Load(MachineType::TaggedSigned(), m.Parameter(0),
+                          m.Int64Constant(index));
+    OpIndex word = m.TaggedBitcast(load, RegisterRepresentation::Tagged(),
+                                   RegisterRepresentation::Word64(),
+                                   TaggedBitcastOp::Kind::kSmi);
+    return m.Word64ShiftRightArithmeticShiftOutZeros(word, 32);
+  };
+  const int32_t kIndex = 23;
+  {
+    StreamBuilder m(this, MachineType::Int64(), MachineType::Pointer());
+    // Make sure we don't fold the shift into the following add:
+    m.Return(m.Emit(TSBinop::kWord64Add, untag(m, kIndex), m.Parameter(0)));
+    Stream s = m.Build();
+    if (COMPRESS_POINTERS_BOOL) {
+      // A compressed field has no upper half to load.
+      for (size_t i = 0; i < s.size(); ++i) {
+        EXPECT_NE(kLoong64Ld_w, s[i]->arch_opcode());
+      }
+    } else {
+      ASSERT_EQ(2U, s.size());
+      EXPECT_EQ(kLoong64Ld_w, s[0]->arch_opcode());
+      EXPECT_EQ(kMode_MRI, s[0]->addressing_mode());
+      ASSERT_EQ(2U, s[0]->InputCount());
+      EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
+      EXPECT_EQ(kIndex + 4, s.ToInt32(s[0]->InputAt(1)));
+      EXPECT_EQ(kLoong64Add_d, s[1]->arch_opcode());
+    }
+  }
+  if (COMPRESS_POINTERS_BOOL) return;
+  {
+    // The truncation to 32 bits is folded as well.
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer());
+    m.Return(m.TruncateWord64ToWord32(untag(m, kIndex)));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kLoong64Ld_w, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, s[0]->addressing_mode());
+    ASSERT_EQ(2U, s[0]->InputCount());
+    EXPECT_EQ(kIndex + 4, s.ToInt32(s[0]->InputAt(1)));
+  }
+  {
+    // A Smi with another use is loaded in full.
+    StreamBuilder m(this, MachineType::Int64(), MachineType::Pointer());
+    OpIndex load = m.Load(MachineType::TaggedSigned(), m.Parameter(0),
+                          m.Int64Constant(kIndex));
+    OpIndex word = m.TaggedBitcast(load, RegisterRepresentation::Tagged(),
+                                   RegisterRepresentation::Word64(),
+                                   TaggedBitcastOp::Kind::kSmi);
+    OpIndex sar = m.Word64ShiftRightArithmeticShiftOutZeros(word, 32);
+    m.Return(m.Emit(TSBinop::kWord64Add, sar, word));
+    Stream s = m.Build();
+    for (size_t i = 0; i < s.size(); ++i) {
+      EXPECT_NE(kLoong64Ld_w, s[i]->arch_opcode());
+    }
+  }
+}
+
 TEST_F(TurboshaftInstructionSelectorTest, Word32ReverseBytes) {
   {
     StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
@@ -1879,7 +1939,7 @@ TEST_P(TurboshaftInstructionSelectorBranchIfOverflowTest,
   m.Bind(loop_header);
   OpIndex phi = m.PendingLoopPhi(v1, phi_repr);
   OpIndex binop = m.Emit(ovf_binop.op, v1, v2);
-  m.Branch(m.Word32Equal(m.Projection(binop, 1), m.Word32Constant(0)), b1, b2);
+  m.Branch(m.Word32Equal(m.Projection(binop, 1), 0), b1, b2);
   m.Bind(b2);
   m.Goto(loop_header);
   m.Bind(b1);
@@ -2165,9 +2225,10 @@ TEST_F(TurboshaftInstructionSelectorTest, AtomicStoreWithWriteBarrier) {
   StreamBuilder m(this, MachineType::Int32(), MachineType::Int64(),
                   MachineType::Int64(), MachineType::AnyTagged());
   m.Store(m.Parameter(0), m.Parameter(1), m.Parameter(2),
-          StoreOp::Kind::Aligned(BaseTaggedness::kTaggedBase).Atomic(),
+          StoreOp::Kind::Aligned(BaseTaggedness::kTaggedBase)
+              .Atomic(AtomicMemoryOrder::kSeqCst),
           MemoryRepresentation::TaggedPointer(),
-          WriteBarrierKind::kFullWriteBarrier, AtomicMemoryOrder::kSeqCst);
+          WriteBarrierKind::kFullWriteBarrier);
   m.Return(m.Int32Constant(0));
   Stream s = m.Build(kAllExceptNopInstructions);
   ASSERT_EQ(3U, s.size());

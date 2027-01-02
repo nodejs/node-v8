@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 
+#include <cstddef>
 #include <iosfwd>
 
 #include "v8-callbacks.h"     // NOLINT(build/include_directory)
@@ -183,14 +184,48 @@ class V8_EXPORT Message {
   bool IsSharedCrossOrigin() const;
   bool IsOpaque() const;
 
+  static void PrintCurrentStackTrace(Isolate* isolate, std::ostream& out);
+
+  // TODO(563337460): Remove once the deprecated callback overload is removed.
+  // Keep explicit nullptr calls unambiguous when overloading the callbacks.
+  static void PrintCurrentStackTrace(Isolate* isolate, std::ostream& out,
+                                     std::nullptr_t);
+
   /**
-   * If provided, the callback can be used to selectively include
-   * or redact frames based on their script names. (true to include a frame)
+   * The callback can be used to selectively include or redact frames based on
+   * their script names. (true to include a frame) Script name resolution and
+   * caller-script inheritance for scriptless frames match the origin-aware
+   * overload below.
+   */
+  V8_DEPRECATED(
+      "Use the overload taking "
+      "PrintCurrentStackTraceWithOriginFilterCallback.")
+  static void PrintCurrentStackTrace(
+      Isolate* isolate, std::ostream& out,
+      PrintCurrentStackTraceFilterCallback should_include_frame_callback);
+
+  /**
+   * The callback gets the script's name and
+   * ScriptOriginOptions::IsSharedCrossOrigin() value. Return true to print a
+   * frame, or false to print "<redacted>" instead.
+   *
+   * For eval / Function frames, the callback receives the outermost named user
+   * script in the eval chain (and IsSharedCrossOrigin() is true only if every
+   * script in that chain is shared cross-origin). The embedder-provided script
+   * name is preferred over //# sourceURL= (which is only used as a fallback
+   * when the script name is empty and the script is not opaque non-shared).
+   *
+   * A frame without a script, such as a built-in function, is checked using
+   * the nearest caller in the same synchronous or asynchronous segment that
+   * has a script (synchronous frames never inherit from an async
+   * continuation). This only changes what the callback gets, not how the
+   * frame is printed. If no such caller has a script, the callback gets an
+   * empty script name and false.
    */
   static void PrintCurrentStackTrace(
       Isolate* isolate, std::ostream& out,
-      PrintCurrentStackTraceFilterCallback should_include_frame_callback =
-          nullptr);
+      PrintCurrentStackTraceWithOriginFilterCallback
+          should_include_frame_callback);
 
   static const int kNoLineNumberInfo = 0;
   static const int kNoColumnInfo = 0;

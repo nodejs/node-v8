@@ -79,6 +79,8 @@ class V8_EXPORT_PRIVATE MacroAssembler
   void CheckPageFlag(Register object, Register scratch, int mask, Condition cc,
                      Label* condition_met,
                      Label::Distance condition_met_distance = Label::kFar);
+  void JumpIfMarking(Label* is_marking,
+                     Label::Distance condition_met_distance = Label::kFar);
 
   void PreCheckSkippedWriteBarrier(Register object, Register value,
                                    Register scratch, Label* ok);
@@ -237,9 +239,11 @@ class V8_EXPORT_PRIVATE MacroAssembler
     j(equal, dest);
   }
 
-  void JumpIfLessThan(Register a, int32_t b, Label* dest) {
+  void JumpIfLessThanOrJumpIfEqual(Register a, int32_t b, Label* if_less,
+                                   Label* if_equal) {
     cmp(a, Immediate(b));
-    j(less, dest);
+    j(less, if_less);
+    j(equal, if_equal);
   }
 
   void SmiUntag(Register reg) { sar(reg, kSmiTagSize); }

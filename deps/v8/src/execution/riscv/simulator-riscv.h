@@ -286,13 +286,25 @@ class SimInstructionBase : public InstructionBase {
   inline Instruction* instr() const { return instr_; }
   inline int32_t operand() const { return operand_; }
 
+  // These hide the InstructionBase versions: operand_ already has the upper
+  // half cleared for a 16-bit instruction, so a field read needs no test of
+  // the instruction size.
+  inline Instr InstructionBits() const { return operand_; }
+  inline uint8_t InstructionSize() const { return size_; }
+  inline int Bit(int nr) const { return (InstructionBits() >> nr) & 1; }
+  inline int Bits(int hi, int lo) const {
+    return (InstructionBits() >> lo) & ((2U << (hi - lo)) - 1);
+  }
+
  protected:
-  SimInstructionBase() : operand_(-1), instr_(nullptr), type_(kUnsupported) {}
+  SimInstructionBase()
+      : operand_(-1), instr_(nullptr), type_(kUnsupported), size_(0) {}
   explicit SimInstructionBase(Instruction* instr) {}
 
   int32_t operand_;
   Instruction* instr_;
   Type type_;
+  uint8_t size_;
 
  private:
   DISALLOW_ASSIGN(SimInstructionBase);
@@ -300,14 +312,30 @@ class SimInstructionBase : public InstructionBase {
 
 class SimInstruction : public InstructionGetters<SimInstructionBase> {
  public:
+  // The encoding types of the 32-bit instructions by major opcode bits 6..2.
+  static constexpr auto kBaseOpcodeTypes = [] {
+    std::array<Type, 32> types{};
+    for (Instr i = 0; i < 32; i++) types[i] = BaseOpcodeType((i << 2) | 3);
+    return types;
+  }();
+
   SimInstruction() {}
 
   explicit SimInstruction(Instruction* instr) { *this = instr; }
 
-  SimInstruction& operator=(Instruction* instr) {
-    operand_ = *reinterpret_cast<const int32_t*>(instr);
+  V8_INLINE SimInstruction& operator=(Instruction* instr) {
     instr_ = instr;
-    type_ = InstructionBase::InstructionType();
+    // Test the size of the instruction only once: the bits to read and the
+    // way to find the type both follow from it.
+    if (instr->IsShortInstruction()) {
+      size_ = kShortInstrSize;
+      operand_ = 0x0000FFFF & (*reinterpret_cast<const ShortInstr*>(instr));
+      type_ = RvcOpcodeType(operand_);
+    } else {
+      size_ = kInstrSize;
+      operand_ = *reinterpret_cast<const Instr*>(instr);
+      type_ = kBaseOpcodeTypes[(operand_ & kBaseOpcodeMask) >> 2];
+    }
     DCHECK(reinterpret_cast<void*>(&operand_) == this);
     return *this;
   }
@@ -673,10 +701,16 @@ class Simulator : public SimulatorBase {
   uintptr_t SwapShadowStack(uintptr_t value, int nest);
 
   // Manage instruction tracing.
-  bool InstructionTracingEnabled() const { return instruction_tracing_; }
-  void SetInstructionTracing(bool enabled) { instruction_tracing_ = enabled; }
+  bool InstructionTracingEnabled() const {
+    return V8_UNLIKELY(instruction_tracing_);
+  }
+  void SetInstructionTracing(bool enabled) {
+    instruction_tracing_ = enabled;
+    UpdateInstructionChecks();
+  }
   void ToggleInstructionTracing() {
     instruction_tracing_ = !instruction_tracing_;
+    UpdateInstructionChecks();
   }
 
  private:
@@ -733,6 +767,8 @@ class Simulator : public SimulatorBase {
                           FormatResult format_result = {});
 
   void CheckMemoryAccess(uintptr_t address, uintptr_t stack);
+  [[noreturn]] V8_NOINLINE void ReportAccessBelowStackPointer(uintptr_t address,
+                                                              uintptr_t stack);
   // "Probe" if an address range can be read. This is currently implemented
   // by doing a 1-byte read of the last accessed byte, since the assumption is
   // that if the last byte is accessible, also all lower bytes are accessible
@@ -751,8 +787,10 @@ class Simulator : public SimulatorBase {
   template <typename T>
   void WriteMem(sreg_t addr, T value, Instruction* instr);
 
-  // Helper for debugging memory access.
-  inline void DieOrDebug();
+  // Helpers for debugging memory access.
+  V8_NOINLINE void DieOrDebug();
+  V8_NOINLINE void ReportBadMemoryAccess(bool is_write, sreg_t addr,
+                                         Instruction* instr);
 
 #if V8_TARGET_ARCH_RISCV32
   template <typename T>
@@ -848,7 +886,7 @@ class Simulator : public SimulatorBase {
   inline int16_t rvc_imm5_d() const { return instr_.RvcImm5DValue(); }
   inline int16_t rvc_imm8_b() const { return instr_.RvcImm8BValue(); }
 
-  inline void set_rd(sreg_t value, bool trace = true) {
+  V8_INLINE void set_rd(sreg_t value, bool trace = true) {
     set_register(rd_reg(), value);
 #if V8_TARGET_ARCH_RISCV64
     if (trace) TraceRegWr(get_register(rd_reg()), DWORD);
@@ -880,7 +918,7 @@ class Simulator : public SimulatorBase {
     set_fpu_register(rd_reg(), value);
     if (trace) TraceRegWr(get_fpu_register(rd_reg()), DOUBLE);
   }
-  inline void set_rvc_rd(sreg_t value, bool trace = true) {
+  V8_INLINE void set_rvc_rd(sreg_t value, bool trace = true) {
     set_register(rvc_rd_reg(), value);
 #if V8_TARGET_ARCH_RISCV64
     if (trace) TraceRegWr(get_register(rvc_rd_reg()), DWORD);
@@ -1271,6 +1309,11 @@ class Simulator : public SimulatorBase {
 
   // Executes one instruction.
   void InstructionDecode(Instruction* instr);
+  void DecodeInstruction(Instruction* instr);
+  void UnrecognizedInstruction(Instruction* instr);
+  void ExecuteWithChecks(Instruction* instr);
+  // Sets instruction_checks_, which Execute tests before each instruction.
+  void UpdateInstructionChecks();
 
   // ICache.
   static void CheckICache(base::CustomMatcherHashMap* i_cache,
@@ -1350,6 +1393,7 @@ class Simulator : public SimulatorBase {
   // Take a copy of the v8 simulator tracing flag because flags are frozen after
   // start.
   bool instruction_tracing_ = v8_flags.trace_sim;
+  bool instruction_checks_ = true;
   int64_t icount_;
   sreg_t* watch_address_ = nullptr;
   sreg_t watch_value_ = 0;

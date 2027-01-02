@@ -17,7 +17,6 @@
 #include "src/objects/instance-type.h"
 #include "src/objects/js-function.h"
 #include "src/objects/property-details.h"
-#include "src/objects/swiss-name-dictionary.h"
 
 namespace v8 {
 namespace internal {
@@ -84,8 +83,7 @@ void Int32AbsWithOverflow::GenerateCode(MaglevAssembler* masm,
 
   Label done;
   DCHECK(ToRegister(ValueInput()) == out);
-  __ MacroAssembler::Branch(&done, greater_equal, out, Operand(zero_reg),
-                            Label::Distance::kNear);
+  __ MacroAssembler::Branch(&done, greater_equal, out, Operand(zero_reg));
 
   // Output register must not be a register input into the eager deopt info.
   DCHECK_REGLIST_EMPTY(RegList{out} &
@@ -210,21 +208,15 @@ void BuiltinStringFromCharCode::GenerateCode(MaglevAssembler* masm,
   }
 }
 
-void InlinedAllocation::SetValueLocationConstraints() {
-  UseRegister(AllocationBlockInput());
-  if (offset() == 0) {
-    DefineSameAsFirst(this);
-  } else {
-    DefineAsRegister(this);
-  }
+void SubAllocation::SetValueLocationConstraints() {
+  UseRegister(BaseAllocationInput());
+  DefineAsRegister(this);
 }
 
-void InlinedAllocation::GenerateCode(MaglevAssembler* masm,
-                                     const ProcessingState& state) {
-  if (offset() != 0) {
-    __ Add_d(ToRegister(result()), ToRegister(AllocationBlockInput()),
-             Operand(offset()));
-  }
+void SubAllocation::GenerateCode(MaglevAssembler* masm,
+                                 const ProcessingState& state) {
+  __ Add_d(ToRegister(result()), ToRegister(BaseAllocationInput()),
+           Operand(offset()));
 }
 
 void ArgumentsLength::SetValueLocationConstraints() { DefineAsRegister(this); }
@@ -244,8 +236,7 @@ void RestLength::GenerateCode(MaglevAssembler* masm,
   Label done;
   __ Ld_d(length, MemOperand(fp, StandardFrameConstants::kArgCOffset));
   __ Sub_d(length, length, Operand(formal_parameter_count() + 1));
-  __ MacroAssembler::Branch(&done, greater_equal, length, Operand(zero_reg),
-                            Label::Distance::kNear);
+  __ MacroAssembler::Branch(&done, greater_equal, length, Operand(zero_reg));
   __ mov(length, zero_reg);
   __ bind(&done);
   __ UncheckedSmiTagInt32(length);
@@ -261,12 +252,13 @@ void CheckedIntPtrToInt32::SetValueLocationConstraints() {
 void CheckedIntPtrToInt32::GenerateCode(MaglevAssembler* masm,
                                         const ProcessingState& state) {
   Register input_reg = ToRegister(ValueInput());
-  __ MacroAssembler::Branch(__ GetDeoptLabel(this, DeoptimizeReason::kNotInt32),
-                            gt, input_reg,
-                            Operand(std::numeric_limits<int32_t>::max()));
-  __ MacroAssembler::Branch(__ GetDeoptLabel(this, DeoptimizeReason::kNotInt32),
-                            lt, input_reg,
-                            Operand(std::numeric_limits<int32_t>::min()));
+  // The input fits in an Int32 if it equals its sign-extended low word.
+  MaglevAssembler::TemporaryRegisterScope temps(masm);
+  Register scratch = temps.AcquireScratch();
+  __ slli_w(scratch, input_reg, 0);
+  Label* fail = __ GetDeoptLabel(this, DeoptimizeReason::kNotInt32);
+  __ RecordComment("-- Jump to eager deopt");
+  __ MacroAssembler::Branch(fail, ne, scratch, Operand(input_reg));
 }
 
 void CheckFloat64SameValue::SetValueLocationConstraints() {
@@ -352,6 +344,19 @@ void Int32Subtract::GenerateCode(MaglevAssembler* masm,
 
 void Int32Multiply::SetValueLocationConstraints() {
   UseRegister(LeftInput());
+  if (std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex)) {
+    if (IsInt32MultiplyByOne(*constant)) {
+      UseAny(RightInput());
+      DefineSameAsFirst(this);
+      return;
+    }
+    if (TryGetInt32MultiplyPowerOfTwoShift(*constant) ||
+        TryGetInt32MultiplyPlusOneShift(*constant)) {
+      UseAny(RightInput());
+      DefineAsRegister(this);
+      return;
+    }
+  }
   UseRegister(RightInput());
   DefineAsRegister(this);
 }
@@ -359,10 +364,27 @@ void Int32Multiply::SetValueLocationConstraints() {
 void Int32Multiply::GenerateCode(MaglevAssembler* masm,
                                  const ProcessingState& state) {
   Register left = ToRegister(LeftInput());
-  Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
 
-  // TODO(leszeks): peephole optimise multiplication by a constant.
+  if (std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex)) {
+    if (IsInt32MultiplyByOne(*constant)) {
+      DCHECK_EQ(out, left);
+      return;
+    }
+    if (std::optional<int> shift =
+            TryGetInt32MultiplyPowerOfTwoShift(*constant)) {
+      DCHECK_GT(*shift, 0);
+      __ slli_w(out, left, *shift);
+      return;
+    }
+    if (std::optional<int> shift = TryGetInt32MultiplyPlusOneShift(*constant)) {
+      DCHECK_GT(*shift, 0);
+      __ Alsl_w(out, left, left, *shift);
+      return;
+    }
+  }
+
+  Register right = ToRegister(RightInput());
   __ Mul_w(out, left, Operand(right));
 }
 
@@ -375,16 +397,58 @@ void Int32MultiplyOverflownBits::SetValueLocationConstraints() {
 void Int32MultiplyOverflownBits::GenerateCode(MaglevAssembler* masm,
                                               const ProcessingState& state) {
   Register left = ToRegister(LeftInput());
+  Register out = ToRegister(result());
+  Register right = ToRegister(RightInput());
+#ifdef DEBUG
+  std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex);
+  DCHECK(!constant.has_value() ||
+         !TryGetInt32MultiplyPowerOfTwoShift(*constant).has_value());
+#endif
+  __ Mulh_w(out, left, Operand(right));
+}
+
+void Int32Min::SetValueLocationConstraints() {
+  UseRegister(LeftInput());
+  UseRegister(RightInput());
+  DefineAsRegister(this);
+}
+
+void Int32Min::GenerateCode(MaglevAssembler* masm,
+                            const ProcessingState& state) {
+  Register left = ToRegister(LeftInput());
   Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
   MaglevAssembler::TemporaryRegisterScope temps(masm);
-  Register scratch = temps.AcquireScratch();
+  Register lhs = temps.AcquireScratch();
+  Register rhs = temps.AcquireScratch();
+  __ slli_w(lhs, left, 0);
+  __ slli_w(rhs, right, 0);
+  __ slt(out, lhs, rhs);
+  __ maskeqz(lhs, lhs, out);
+  __ masknez(rhs, rhs, out);
+  __ or_(out, lhs, rhs);
+}
 
-  // TODO(leszeks): peephole optimise multiplication by a constant.
-  __ Mul_w(scratch, left, Operand(right));
-  __ srai_d(scratch, scratch, 32);
-  __ Mulh_w(out, left, Operand(right));
-  __ xor_(out, out, scratch);
+void Int32Max::SetValueLocationConstraints() {
+  UseRegister(LeftInput());
+  UseRegister(RightInput());
+  DefineAsRegister(this);
+}
+
+void Int32Max::GenerateCode(MaglevAssembler* masm,
+                            const ProcessingState& state) {
+  Register left = ToRegister(LeftInput());
+  Register right = ToRegister(RightInput());
+  Register out = ToRegister(result());
+  MaglevAssembler::TemporaryRegisterScope temps(masm);
+  Register lhs = temps.AcquireScratch();
+  Register rhs = temps.AcquireScratch();
+  __ slli_w(lhs, left, 0);
+  __ slli_w(rhs, right, 0);
+  __ slt(out, rhs, lhs);
+  __ maskeqz(lhs, lhs, out);
+  __ masknez(rhs, rhs, out);
+  __ or_(out, lhs, rhs);
 }
 
 void Int32Divide::SetValueLocationConstraints() {
@@ -495,17 +559,49 @@ void Int32SubtractWithOverflow::GenerateCode(MaglevAssembler* masm,
 
 void Int32MultiplyWithOverflow::SetValueLocationConstraints() {
   UseRegister(LeftInput());
-  UseRegister(RightInput());
+  std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex);
+  if (constant.has_value() && TryGetInt32MultiplyPowerOfTwoShift(*constant)) {
+    UseAny(RightInput());
+  } else {
+    UseRegister(RightInput());
+  }
   DefineAsRegister(this);
-  set_temporaries_needed(2);
 }
 void Int32MultiplyWithOverflow::GenerateCode(MaglevAssembler* masm,
                                              const ProcessingState& state) {
   Register left = ToRegister(LeftInput());
-  Register right = ToRegister(RightInput());
   Register out = ToRegister(result());
+  std::optional<int32_t> constant = TryGetInt32ConstantInput(kRightIndex);
 
-  // TODO(leszeks): peephole optimise multiplication by a constant.
+  if (std::optional<int> shift =
+          constant.has_value() ? TryGetInt32MultiplyPowerOfTwoShift(*constant)
+                               : std::nullopt) {
+    // Multiplication by a power of two is a shift; it overflows unless
+    // shifting the result back recovers the input.
+    MaglevAssembler::TemporaryRegisterScope temps(masm);
+    bool out_alias_input = out == left;
+    Register res = out;
+    if (out_alias_input) {
+      res = temps.AcquireScratch();
+    }
+    Register back = temps.AcquireScratch();
+
+    DCHECK_GT(*shift, 0);
+    __ slli_w(res, left, *shift);
+    __ srai_w(back, res, *shift);
+    DCHECK_REGLIST_EMPTY(RegList{res} &
+                         GetGeneralRegistersUsedAsInputs(eager_deopt_info()));
+    Label* fail = __ GetDeoptLabel(this, DeoptimizeReason::kOverflow);
+    __ RecordComment("-- Jump to eager deopt");
+    __ MacroAssembler::Branch(fail, ne, left, Operand(back));
+
+    if (out_alias_input) {
+      __ Move(out, res);
+    }
+    return;
+  }
+
+  Register right = ToRegister(RightInput());
 
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   bool out_alias_input = out == left || out == right;
@@ -524,8 +620,7 @@ void Int32MultiplyWithOverflow::GenerateCode(MaglevAssembler* masm,
 
   // If the result is zero, check if either lhs or rhs is negative.
   Label end;
-  __ MacroAssembler::Branch(&end, ne, res, Operand(zero_reg),
-                            Label::Distance::kNear);
+  __ MacroAssembler::Branch(&end, ne, res, Operand(zero_reg));
   {
     Register maybeNegative = scratch;
     __ add_w(maybeNegative, left, right);
@@ -616,10 +711,6 @@ void Int32ModulusWithOverflow::SetValueLocationConstraints() {
 }
 void Int32ModulusWithOverflow::GenerateCode(MaglevAssembler* masm,
                                             const ProcessingState& state) {
-  // If AreAliased(lhs, rhs):
-  //   deopt if lhs < 0  // Minus zero.
-  //   0
-  //
   // Using same algorithm as in MachineLoweringReducer:
   //   if rhs <= 0 then
   //     rhs = -rhs
@@ -644,16 +735,6 @@ void Int32ModulusWithOverflow::GenerateCode(MaglevAssembler* masm,
 
   // For the modulus algorithm described above, lhs and rhs must not alias
   // each other.
-  if (lhs == rhs) {
-    // TODO(victorgomes): This ideally should be kMinusZero, but Maglev only
-    // allows one deopt reason per IR.
-    Label* deopt = __ GetDeoptLabel(this, DeoptimizeReason::kDivisionByZero);
-    __ RecordComment("-- Jump to eager deopt");
-    __ MacroAssembler::Branch(deopt, lt, lhs, Operand(zero_reg));
-    __ Move(out, zero_reg);
-    return;
-  }
-
   DCHECK(!AreAliased(lhs, rhs));
 
   ZoneLabelRef done(masm);
@@ -689,11 +770,11 @@ void Int32ModulusWithOverflow::GenerateCode(MaglevAssembler* masm,
   Register msk = temps.AcquireScratch();
   __ Sub_w(msk, rhs, Operand(1));
   __ and_(scratch, rhs, msk);
-  __ MacroAssembler::Branch(&rhs_not_power_of_2, ne, scratch, Operand(zero_reg),
-                            Label::kNear);
+  __ MacroAssembler::Branch(&rhs_not_power_of_2, ne, scratch,
+                            Operand(zero_reg));
   // {rhs} is power of 2.
   __ and_(out, lhs, msk);
-  __ MacroAssembler::Branch(*done, Label::kNear);
+  __ Jump(*done);
 
   __ bind(&rhs_not_power_of_2);
   __ mod_w(out, lhs, rhs);
@@ -934,7 +1015,7 @@ void Float64Min::GenerateCode(MaglevAssembler* masm,
 
   Label is_nan, done;
   __ Float64Min(out, left, right, &is_nan);
-  __ MacroAssembler::Branch(&done);
+  __ Jump(&done);
   __ bind(&is_nan);
   __ fadd_d(out, left, right);
   __ bind(&done);
@@ -963,7 +1044,7 @@ void Float64Max::GenerateCode(MaglevAssembler* masm,
 
   Label is_nan, done;
   __ Float64Max(out, left, right, &is_nan);
-  __ MacroAssembler::Branch(&done);
+  __ Jump(&done);
   __ bind(&is_nan);
   __ fadd_d(out, left, right);
   __ bind(&done);
@@ -1049,11 +1130,9 @@ void CheckJSDataViewBounds::GenerateCode(MaglevAssembler* masm,
   if (element_size > 1) {
     limit = temps.Acquire();
     __ Sub_w(limit, byte_length, Operand(element_size - 1));
-    __ MacroAssembler::Branch(&fail, lt, limit, Operand(zero_reg),
-                              Label::Distance::kNear);
+    __ MacroAssembler::Branch(&fail, lt, limit, Operand(zero_reg));
   }
-  __ MacroAssembler::Branch(&done, ult, index, Operand(limit),
-                            Label::Distance::kNear);
+  __ MacroAssembler::Branch(&done, ult, index, Operand(limit));
   __ bind(&fail);
   __ EmitEagerDeopt(this, DeoptimizeReason::kOutOfBounds);
 
@@ -1073,18 +1152,6 @@ void ChangeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
                         ToDoubleRegister(ValueInput()));
 }
 
-void Float64ToSilencedFloat64::SetValueLocationConstraints() {
-  UseRegister(ValueInput());
-  DefineSameAsFirst(this);
-}
-void Float64ToSilencedFloat64::GenerateCode(MaglevAssembler* masm,
-                                            const ProcessingState& state) {
-  // The hole value is a signalling NaN, so just silence it to get the
-  // float64 value.
-  __ FPUCanonicalizeNaN(ToDoubleRegister(this->result()),
-                        ToDoubleRegister(ValueInput()));
-}
-
 void UnsafeFloat64ToHoleyFloat64::SetValueLocationConstraints() {
   UseRegister(ValueInput());
   DefineSameAsFirst(this);
@@ -1094,7 +1161,7 @@ void UnsafeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
 
 namespace {
 
-enum class ReduceInterruptBudgetType { kLoop, kReturn };
+enum class ReduceInterruptBudgetType { kLoop, kEntry };
 
 void HandleInterruptsAndTiering(MaglevAssembler* masm, ZoneLabelRef done,
                                 Node* node, ReduceInterruptBudgetType type,
@@ -1118,7 +1185,7 @@ void HandleInterruptsAndTiering(MaglevAssembler* masm, ZoneLabelRef done,
     __ CallRuntime(Runtime::kBytecodeBudgetLoopInterrupt_Maglev, 2);
     save_register_state.DefineSafepointWithLazyDeopt(node->lazy_deopt_info());
   } else {
-    DCHECK_EQ(type, ReduceInterruptBudgetType::kReturn);
+    DCHECK_EQ(type, ReduceInterruptBudgetType::kEntry);
     SaveRegisterStateForCall save_register_state(masm,
                                                  node->register_snapshot());
     Register function = scratch0;
@@ -1129,7 +1196,7 @@ void HandleInterruptsAndTiering(MaglevAssembler* masm, ZoneLabelRef done,
     __ CallRuntime(Runtime::kBytecodeBudgetInterrupt_Maglev, 1);
     save_register_state.DefineSafepoint();
   }
-  __ MacroAssembler::Branch(*done);
+  __ Jump(*done);
 }
 
 void GenerateReduceInterruptBudget(MaglevAssembler* masm, Node* node,
@@ -1172,16 +1239,16 @@ void ReduceInterruptBudgetForLoop::GenerateCode(MaglevAssembler* masm,
   }
 }
 
-int ReduceInterruptBudgetForReturn::MaxCallStackArgs() const { return 1; }
+int ReduceInterruptBudgetForEntry::MaxCallStackArgs() const { return 1; }
 
-void ReduceInterruptBudgetForReturn::SetValueLocationConstraints() {
+void ReduceInterruptBudgetForEntry::SetValueLocationConstraints() {
   UseRegister(FeedbackCellInput());
   set_temporaries_needed(1);
 }
-void ReduceInterruptBudgetForReturn::GenerateCode(
-    MaglevAssembler* masm, const ProcessingState& state) {
+void ReduceInterruptBudgetForEntry::GenerateCode(MaglevAssembler* masm,
+                                                 const ProcessingState& state) {
   GenerateReduceInterruptBudget(masm, this, ToRegister(FeedbackCellInput()),
-                                ReduceInterruptBudgetType::kReturn, amount());
+                                ReduceInterruptBudgetType::kEntry, amount());
 }
 
 // ---
@@ -1210,16 +1277,20 @@ void Return::GenerateCode(MaglevAssembler* masm, const ProcessingState& state) {
   // incoming argc's register (if it's still valid).
   __ Ld_d(actual_params_size,
           MemOperand(fp, StandardFrameConstants::kArgCOffset));
-  __ li(params_size, Operand(formal_params_size));
 
   // If actual is bigger than formal, then we should use it to free up the stack
-  // arguments.
-  Label corrected_args_count;
-  __ MacroAssembler::Branch(&corrected_args_count, ge, params_size,
-                            Operand(actual_params_size),
-                            Label::Distance::kNear);
-  __ Move(params_size, actual_params_size);
-  __ bind(&corrected_args_count);
+  // arguments. Both counts include the receiver, so without formal parameters
+  // the actual count is never smaller.
+  if (formal_params_size > 1) {
+    __ li(params_size, Operand(formal_params_size));
+    Label corrected_args_count;
+    __ MacroAssembler::Branch(&corrected_args_count, ge, params_size,
+                              Operand(actual_params_size));
+    __ Move(params_size, actual_params_size);
+    __ bind(&corrected_args_count);
+  } else {
+    params_size = actual_params_size;
+  }
 
   // Leave the frame.
   __ LeaveFrame(StackFrame::MAGLEV);
@@ -1275,41 +1346,37 @@ void LoadDictionaryField::GenerateCode(MaglevAssembler* masm,
   __ LoadTaggedField(properties, object,
                      offsetof(JSReceiver, properties_or_hash_));
 
-  if (!V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    int entry_index = NameDictionary::kElementsStartIndex +
-                      dictionary_index() * NameDictionary::kEntrySize;
-    int max_index = entry_index + NameDictionary::kEntrySize - 1;
+  int entry_index = NameDictionary::kElementsStartIndex +
+                    dictionary_index() * NameDictionary::kEntrySize;
+  int max_index = entry_index + NameDictionary::kEntrySize - 1;
 
-    Register length = temps.Acquire();
-    __ Ld_w(length, FieldMemOperand(properties, FixedArrayBase::kLengthOffset));
-    // Length is sign-extended and max_index is an immediate; so we can directly
-    // use 64-bit comparison.
-    __ CompareIntPtrAndJumpIf(length, max_index, ls, deferred_fallback);
+  Register length = temps.Acquire();
+  __ Ld_w(length, FieldMemOperand(properties, FixedArrayBase::kLengthOffset));
+  // Length is sign-extended and max_index is an immediate; so we can directly
+  // use 64-bit comparison.
+  __ CompareIntPtrAndJumpIf(length, max_index, ls, deferred_fallback);
 
-    Register scratch = length;
-    int key_offset = NameDictionary::OffsetOfElementAt(
-        entry_index + NameDictionary::kEntryKeyIndex);
-    __ LoadTaggedField(scratch, properties, key_offset);
-    __ CompareTaggedAndBranch(deferred_fallback, kNotEqual, scratch,
-                              Operand(name().object()));
+  Register scratch = length;
+  int key_offset = NameDictionary::OffsetOfElementAt(
+      entry_index + NameDictionary::kEntryKeyIndex);
+  __ LoadTaggedField(scratch, properties, key_offset);
+  __ CompareTaggedAndJumpIf(scratch, name().object(), kNotEqual,
+                            deferred_fallback);
 
-    __ LoadTaggedField(scratch, properties,
-                       NameDictionary::OffsetOfElementAt(
-                           entry_index + NameDictionary::kEntryDetailsIndex));
-    __ SmiToInt32(scratch);
-    __ And(scratch, scratch, Operand(PropertyDetails::KindField::kMask));
-    // Both scratch and PropertyDetails::KindField::encode are zero-extended;
-    // direct 64-bit comparison is safe.
-    __ MacroAssembler::Branch(
-        deferred_fallback, kNotEqual, scratch,
-        Operand(PropertyDetails::KindField::encode(PropertyKind::kData)));
+  __ LoadTaggedField(scratch, properties,
+                     NameDictionary::OffsetOfElementAt(
+                         entry_index + NameDictionary::kEntryDetailsIndex));
+  __ SmiToInt32(scratch);
+  __ And(scratch, scratch, Operand(PropertyDetails::KindField::kMask));
+  // Both scratch and PropertyDetails::KindField::encode are zero-extended;
+  // direct 64-bit comparison is safe.
+  __ MacroAssembler::Branch(
+      deferred_fallback, kNotEqual, scratch,
+      Operand(PropertyDetails::KindField::encode(PropertyKind::kData)));
 
-    __ LoadTaggedField(result_reg, properties,
-                       NameDictionary::OffsetOfElementAt(
-                           entry_index + NameDictionary::kEntryValueIndex));
-  } else {
-    UNREACHABLE();
-  }
+  __ LoadTaggedField(result_reg, properties,
+                     NameDictionary::OffsetOfElementAt(
+                         entry_index + NameDictionary::kEntryValueIndex));
 
   __ bind(*done);
 }

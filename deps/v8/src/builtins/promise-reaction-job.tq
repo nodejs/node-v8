@@ -67,13 +67,8 @@ transitioning macro FuflfillPromiseReactionJob(
 }
 
 // https://tc39.es/ecma262/#sec-promisereactionjob
-extern builtin ResumeGeneratorTrampoline(Context, JSAny, JSGeneratorObject):
-    JSAny;
 extern builtin AsyncGeneratorResumeNext(Context, JSAsyncGeneratorObject): JSAny;
-extern builtin AsyncGeneratorReject(Context, JSAsyncGeneratorObject, JSAny):
-    JSAny;
-extern builtin AsyncFunctionReject(Context, JSAsyncFunctionObject, JSAny):
-    JSAny;
+extern macro LoadCurrentMicrotask(): HeapObject;
 
 transitioning macro ResumeGenerator(
     implicit context: Context)(generator: JSGeneratorObject, argument: JSAny,
@@ -88,27 +83,14 @@ transitioning macro ResumeGenerator(
     const asyncGen = %RawDownCast<JSAsyncGeneratorObject>(generator);
     asyncGen.is_awaiting = SmiConstant(0);
   }
-  try {
-    ResumeGeneratorTrampoline(context, argument, generator);
-  } catch (e, _message) {
-    // The generator body itself is wrapped in a try-catch, so only a
-    // StackOverflow thrown in ResumeGeneratorTrampoline, the callee entry
-    // prologue, or an OSR entry prologue (which precedes exception handler
-    // setup) can reach this handler.
-    dcheck(generator.continuation != SmiConstant(kGeneratorClosed));
-    generator.continuation = SmiConstant(kGeneratorClosed);
-    typeswitch (generator) {
-      case (asyncGen: JSAsyncGeneratorObject): {
-        AsyncGeneratorReject(context, asyncGen, e);
-      }
-      case (asyncFun: JSAsyncFunctionObject): {
-        AsyncFunctionReject(context, asyncFun, e);
-      }
-      case (JSGeneratorObject): {
-        unreachable;
-      }
-    }
-  }
+  dcheck(
+      Is<PromiseReactionJobTask>(LoadCurrentMicrotask()) &&
+      UnsafeCast<PromiseReactionJobTask>(LoadCurrentMicrotask()).handler ==
+          generator &&
+      UnsafeCast<PromiseReactionJobTask>(LoadCurrentMicrotask())
+              .promise_or_capability == Undefined);
+  generator::CallResumeGeneratorTrampolineAndCatch(
+      context, generator, argument);
   if (Is<JSAsyncGeneratorObject>(generator)) {
     const asyncGen = %RawDownCast<JSAsyncGeneratorObject>(generator);
     AsyncGeneratorResumeNext(context, asyncGen);
@@ -117,12 +99,12 @@ transitioning macro ResumeGenerator(
 
 // https://tc39.es/ecma262/#sec-promisereactionjob
 transitioning macro PromiseReactionJob(
-    context: Context, argument: JSAny,
-    handler: Callable|JSGeneratorObject|Undefined,
+    context: Context, argument: JSAny, handler: PromiseReactionHandler,
     promiseOrCapability: JSPromise|PromiseCapability|Undefined,
     reactionType: constexpr PromiseReactionType): JSAny {
   typeswitch (handler) {
     case (generator: JSGeneratorObject): {
+      dcheck(promiseOrCapability == Undefined);
       ResumeGenerator(generator, argument, reactionType);
       return Undefined;
     }
@@ -227,16 +209,14 @@ transitioning macro PromiseRejectReactionJobInline(
 }
 
 transitioning builtin PromiseFulfillReactionJob(
-    implicit context: Context)(value: JSAny,
-    handler: Callable|JSGeneratorObject|Undefined,
+    implicit context: Context)(value: JSAny, handler: PromiseReactionHandler,
     promiseOrCapability: JSPromise|PromiseCapability|Undefined): JSAny {
   return PromiseReactionJob(
       context, value, handler, promiseOrCapability, kPromiseReactionFulfill);
 }
 
 transitioning builtin PromiseRejectReactionJob(
-    implicit context: Context)(reason: JSAny,
-    handler: Callable|JSGeneratorObject|Undefined,
+    implicit context: Context)(reason: JSAny, handler: PromiseReactionHandler,
     promiseOrCapability: JSPromise|PromiseCapability|Undefined): JSAny {
   return PromiseReactionJob(
       context, reason, handler, promiseOrCapability, kPromiseReactionReject);

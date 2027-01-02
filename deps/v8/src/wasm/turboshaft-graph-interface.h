@@ -119,17 +119,6 @@ class V8_EXPORT_PRIVATE WasmGraphBuilderBase {
 
   RegisterRepresentation RepresentationFor(ValueTypeBase type);
 
-  // TODO(14108): Annotate C functions as not having side effects where
-  // appropriate.
-  OpIndex CallC(const MachineSignature* sig, ExternalReference ref,
-                std::initializer_list<OpIndex> args);
-  OpIndex CallC(const MachineSignature* sig, OpIndex function,
-                std::initializer_list<OpIndex> args);
-  OpIndex CallC(const MachineSignature* sig, ExternalReference ref,
-                OpIndex arg) {
-    return CallC(sig, ref, {arg});
-  }
-
   void BuildSetNewStackLimit(V<WordPtr> old_limit, V<WordPtr> new_limit);
 
   V<WordPtr> BuildSwitchToTheCentralStack(V<WordPtr> old_limit);
@@ -138,6 +127,18 @@ class V8_EXPORT_PRIVATE WasmGraphBuilderBase {
   std::pair<V<WordPtr>, V<WordPtr>> BuildSwitchToTheCentralStackIfNeeded();
 
   void BuildSwitchBackFromCentralStack(V<WordPtr> old_sp, V<WordPtr> old_limit);
+
+  // Under --correctness-fuzzer-suppressions, canonicalizes NaNs crossing from
+  // JS into Wasm to quiet_NaN(), so differential fuzzing does not observe
+  // varying NaN bit patterns (crbug.com/597906360). Without the flag, the
+  // input is returned unchanged and no code is emitted.
+  V<compiler::turboshaft::Float32> CanonicalizeNaNForFuzzing(
+      V<compiler::turboshaft::Float32> value);
+  V<compiler::turboshaft::Float64> CanonicalizeNaNForFuzzing(
+      V<compiler::turboshaft::Float64> value);
+  // Same as above, dispatching on {type}. Values of non-float types are
+  // returned unchanged.
+  OpIndex CanonicalizeNaNForFuzzing(OpIndex value, ValueTypeBase type);
 
   Assembler& Asm() { return asm_; }
 

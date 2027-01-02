@@ -373,10 +373,8 @@ contextGroup.addScript(source);
   await success([], `new Array()`);
   await success([undefined, undefined], `new Array(2)`);
   await success([1, 2], `new Array(1, 2)`);
-  await success([1, 2, 3], `Array.from([1, 2, 3])`);
-  await success(3, `Array.from([1, 2, 3]).pop()`);
-  await success([1, 2, 3], `Array.of(1, 2, 3)`);
-  await success(3, `Array.of(1, 2, 3).pop()`);
+  await fail(`Array.from([1, 2, 3])`);
+  await fail(`Array.of(1, 2, 3)`);
 
   const {result: {result: {value: arrayFunctions}}} =
       await Protocol.Runtime.evaluate({
@@ -436,7 +434,7 @@ contextGroup.addScript(source);
   await success(true, `!!typed_array.buffer`);
   await success(0, `typed_array.byteOffset`);
   await success(3, `typed_array.byteLength`);
-  await success({0: 1, 1: 2}, `Uint8Array.of(1, 2)`);
+  await fail(`Uint8Array.of(1, 2)`);
 
   const {result: {result: {value: typedArrayFunctions}}} =
       await Protocol.Runtime.evaluate({
@@ -481,7 +479,7 @@ contextGroup.addScript(source);
     if (f === 'random') {
       await fail('Math.random();');
     } else if (f === 'sumPrecise') {
-      await success(Math[f]([0.5, -0.5]), `Math.${f}([0.5, -0.5]);`, false);
+      await fail('Math.sumPrecise([0.5, -0.5]);');
     } else {
       await success(Math[f](0.5, -0.5), `Math.${f}(0.5, -0.5);`, false);
     }
@@ -550,7 +548,7 @@ contextGroup.addScript(source);
   await fail(`/a/.compile()`);
   await success('a', `/a/.exec('abc')[0]`);
   await success(true, `/a/.test('abc')`);
-  await fail(`/a/.toString()`);
+  await success('/a/', `/a/.toString()`);
 
   // Test JSON functions.
   await success(

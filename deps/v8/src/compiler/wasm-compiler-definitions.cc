@@ -12,6 +12,7 @@
 #include "src/codegen/interface-descriptors-inl.h"
 #include "src/compiler/common-operator.h"
 #include "src/compiler/linkage.h"
+#include "src/tracing/trace-event.h"
 #include "src/wasm/compilation-environment.h"
 #include "src/wasm/wasm-linkage.h"
 #include "src/wasm/wasm-module.h"
@@ -93,15 +94,15 @@ CallDescriptor* GetContinuationResumeDescriptor(Zone* zone) {
   LinkageLocation target_loc = LinkageLocation::ForAnyRegister(target_type);
   // TODO(thibaudm): Add support for arguments and return values.
   LocationSignature::Builder locations(zone, 0, 2);
-  // The WasmFXResume builtin just forwards its register arguments (the stack
-  // pointer and the argument buffer) to the target stack, so expect them to be
-  // in the same registers on stack entry:
+  // Both WasmFXResume and WasmFXSwitch forward the target stack pointer in
+  // WasmFXResumeDescriptor::GetRegisterParameter(0) and the argument buffer in
+  // kReturnRegister0 (matching frameless WasmFXSuspend's return register), so
+  // expect them in those registers on stack entry:
   locations.AddParam(LinkageLocation(LinkageLocation::ForRegister(
       WasmFXResumeDescriptor::GetRegisterParameter(0).code(),
       MachineType::Pointer())));
   locations.AddParam(LinkageLocation(LinkageLocation::ForRegister(
-      WasmFXResumeDescriptor::GetRegisterParameter(1).code(),
-      MachineType::Pointer())));
+      kReturnRegister0.code(), MachineType::Pointer())));
   const RegList kCalleeSaveRegisters;
   const DoubleRegList kCalleeSaveFPRegisters;
   return zone->New<CallDescriptor>(                   // --
@@ -199,6 +200,15 @@ template CallDescriptor* GetWasmCallDescriptor(
 std::ostream& operator<<(std::ostream& os, CheckForNull null_check) {
   return os << (null_check == kWithoutNullCheck ? "no null check"
                                                 : "null check");
+}
+
+WasmDetailedTraceScope::WasmDetailedTraceScope(const char* name) {
+  TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
+                    perfetto::StaticString(name));
+}
+
+WasmDetailedTraceScope::~WasmDetailedTraceScope() {
+  TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"));
 }
 
 }  // namespace v8::internal::compiler

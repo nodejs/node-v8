@@ -32,9 +32,9 @@ CodeGenerator::CodeGenerator(Isolate* isolate, RegExpMacroAssembler* masm,
       masm_(masm),
       bytecode_(bytecode),
       iter_(bytecode_),
-      labels_(zone_.AllocateArray<Label>(bytecode_->ulength().value())),
-      jump_targets_(bytecode_->ulength().value(), &zone_),
-      indirect_jump_targets_(bytecode_->ulength().value(), &zone_),
+      labels_(zone_.AllocateArray<Label>(bytecode_->length().value())),
+      jump_targets_(bytecode_->length().value(), &zone_),
+      indirect_jump_targets_(bytecode_->length().value(), &zone_),
       has_unsupported_bytecode_(false) {}
 
 CodeGenerator::Result CodeGenerator::Assemble(DirectHandle<RegExpData> re_data,
@@ -463,7 +463,7 @@ VISIT(SkipUntilOneOfMasked3, bc0_cp_offset, bc0_advance_by, bc0_table,
   // The fallback version without SIMD for this bytecode emits
   // SkipUntilBitInTable, which might need the nibble table as well.
   Handle<ByteArray> nibble_table;
-  if (masm_->SkipUntilOneOfMasked3UseSimd(args) ||
+  if (masm_->SkipUntilOneOfMasked3UseSimd(bc0_advance_by) ||
       masm_->SkipUntilBitInTableUseSimd(bc0_advance_by)) {
     static_assert(RegExpMacroAssembler::kTableSize == 128);
     nibble_table = isolate_->factory()->NewByteArray(
@@ -506,7 +506,7 @@ void CodeGenerator::PreVisitBytecodes() {
     auto ensure_label = [&]<auto operand>() {
       const uint8_t* pc = iter_.current_address();
       uint32_t offset = Operands::template Get<operand>(pc, no_gc);
-      CHECK_LT(offset, bytecode_->ulength().value());
+      CHECK_LT(offset, bytecode_->length().value());
       if (!jump_targets_.Contains(offset)) {
         jump_targets_.Add(offset);
         if constexpr (bc == Bytecode::kPushBacktrack) {

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <string>
 
 namespace v8_crdtp {
@@ -25,6 +26,27 @@ void DeserializerState::RegisterError(Error error) {
 
 void DeserializerState::RegisterFieldPath(span<char> name) {
   field_path_.push_back(name);
+}
+
+std::optional<size_t> DeserializerState::EnterEnvelopeIfPresent() {
+  if (tokenizer_.TokenTag() != cbor::CBORTokenTag::ENVELOPE)
+    return std::nullopt;
+  const size_t pos_past_envelope =
+      tokenizer_.Status().pos + tokenizer_.GetEnvelopeHeader().outer_size();
+  tokenizer_.EnterEnvelope();
+  return pos_past_envelope;
+}
+
+bool DeserializerState::CheckEnvelopeEnd(
+    std::optional<size_t> pos_past_envelope) {
+  assert(tokenizer_.TokenTag() == cbor::CBORTokenTag::STOP);
+  if (!pos_past_envelope)
+    return true;
+  // The STOP token has a size of 1 byte.
+  if (tokenizer_.Status().pos + 1 == *pos_past_envelope)
+    return true;
+  RegisterError(Error::CBOR_ENVELOPE_CONTENTS_LENGTH_MISMATCH);
+  return false;
 }
 
 std::string DeserializerState::ErrorMessage(span<char> message_name) const {
@@ -70,14 +92,16 @@ bool DeserializerDescriptor::Deserialize(DeserializerState* state,
                                          void* obj) const {
   auto* tokenizer = state->tokenizer();
 
-  // As a special compatibility quirk, allow empty objects if
-  // no mandatory fields are required.
+  // As a special compatibility quirk, allow empty input if no mandatory
+  // fields are required. This is for commands without a "params" property.
+  // Do not accept DONE after the start of the input: that is a truncated
+  // message.
   if (tokenizer->TokenTag() == cbor::CBORTokenTag::DONE &&
-      !mandatory_field_mask_) {
+      tokenizer->Status().pos == 0 && !mandatory_field_mask_) {
     return true;
   }
-  if (tokenizer->TokenTag() == cbor::CBORTokenTag::ENVELOPE)
-    tokenizer->EnterEnvelope();
+  const std::optional<size_t> pos_past_envelope =
+      state->EnterEnvelopeIfPresent();
   if (tokenizer->TokenTag() != cbor::CBORTokenTag::MAP_START) {
     state->RegisterError(Error::CBOR_MAP_START_EXPECTED);
     return false;
@@ -95,6 +119,8 @@ bool DeserializerDescriptor::Deserialize(DeserializerState* state,
     if (!DeserializeField(state, key, &seen_mandatory_fields, obj))
       return false;
   }
+  if (!state->CheckEnvelopeEnd(pos_past_envelope))
+    return false;
   // Only compute mandatory fields once per type.
   int32_t missing_fields = seen_mandatory_fields ^ mandatory_field_mask_;
   if (missing_fields) {
@@ -195,24 +221,50 @@ std::unique_ptr<Serializable> ObjectSerializer::Finish() {
 
 bool ProtocolTypeTraits<double>::Deserialize(DeserializerState* state,
                                              double* value) {
+  UnrestrictedDouble result;
+  if (!ProtocolTypeTraits<UnrestrictedDouble>::Deserialize(state, &result)) {
+    return false;
+  }
+  if (!std::isfinite(result.value)) {
+    state->RegisterError(Error::BINDINGS_FINITE_DOUBLE_VALUE_EXPECTED);
+    return false;
+  }
+  *value = result.value;
+  return true;
+}
+
+void ProtocolTypeTraits<double>::Serialize(double value,
+                                           std::vector<uint8_t>* bytes) {
+  assert(std::isfinite(value));
+  if (!std::isfinite(value)) {
+    bytes->push_back(cbor::EncodeNull());
+    return;
+  }
+  cbor::EncodeDouble(value, bytes);
+}
+
+bool ProtocolTypeTraits<UnrestrictedDouble>::Deserialize(
+    DeserializerState* state,
+    UnrestrictedDouble* value) {
   // Double values that round-trip through JSON may end up getting represented
   // as an int32 (SIGNED, UNSIGNED) on the wire in CBOR. Therefore, we also
   // accept an INT32 here.
   if (state->tokenizer()->TokenTag() == cbor::CBORTokenTag::INT32) {
-    *value = state->tokenizer()->GetInt32();
+    value->value = state->tokenizer()->GetInt32();
     return true;
   }
   if (state->tokenizer()->TokenTag() != cbor::CBORTokenTag::DOUBLE) {
     state->RegisterError(Error::BINDINGS_DOUBLE_VALUE_EXPECTED);
     return false;
   }
-  *value = state->tokenizer()->GetDouble();
+  value->value = state->tokenizer()->GetDouble();
   return true;
 }
 
-void ProtocolTypeTraits<double>::Serialize(double value,
-                                           std::vector<uint8_t>* bytes) {
-  cbor::EncodeDouble(value, bytes);
+void ProtocolTypeTraits<UnrestrictedDouble>::Serialize(
+    UnrestrictedDouble value,
+    std::vector<uint8_t>* bytes) {
+  cbor::EncodeDouble(value.value, bytes);
 }
 
 class IncomingDeferredMessage : public DeferredMessage {

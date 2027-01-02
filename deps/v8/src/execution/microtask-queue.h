@@ -22,6 +22,7 @@ namespace internal {
 
 class Isolate;
 class Microtask;
+class NativeContext;
 class Object;
 class RootVisitor;
 template <typename T>
@@ -79,6 +80,12 @@ class V8_EXPORT_PRIVATE MicrotaskQueue final : public v8::MicrotaskQueue {
   // Clears the queue by discarding all queued Microtasks.
   void ClearMicrotasks();
 
+  // Moves all queued Promise/async microtasks belonging to |native_context|
+  // into |target|, preserving FIFO order in both queues. Leaves CallableTasks
+  // and CallbackTasks in place.
+  void MoveMicrotasksForContext(Tagged<NativeContext> native_context,
+                                MicrotaskQueue* target);
+
   // Microtasks scope depth represents nested scopes controlling microtasks
   // invocation, which happens when depth reaches zero.
   void IncrementMicrotasksScopeDepth() { ++microtasks_depth_; }
@@ -127,6 +134,7 @@ class V8_EXPORT_PRIVATE MicrotaskQueue final : public v8::MicrotaskQueue {
   static const size_t kSizeOffset;
   static const size_t kStartOffset;
   static const size_t kFinishedMicrotaskCountOffset;
+  static const size_t kIsRunningMicrotasksOffset;
 
   static const intptr_t kMinimumCapacity;
 

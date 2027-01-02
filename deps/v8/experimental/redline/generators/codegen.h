@@ -29,6 +29,7 @@ class CodeGen {
 
   fast::Expression* Literal(JsType type = JsType::kUnknown);
   fast::Expression* Integer();  // small or interesting integer
+  fast::Expression* Int32();    // exact signed 32-bit integer, never `-0`
   fast::Expression* Number();
   fast::Expression* String();
   fast::Expression* Boolean();
@@ -40,6 +41,8 @@ class CodeGen {
   fast::Identifier* Variable(JsType type = JsType::kUnknown);
   // A visible variable that may be assigned to, or nullptr.
   fast::Identifier* MutableVariable(JsType type = JsType::kUnknown);
+  // True if Variable(type) returns a variable of exactly this type. If not,
+  // Variable(type) can still return a variable of unknown type.
   bool HasVariable(JsType type = JsType::kUnknown);
 
   // --- composite values ------------------------------------------------------
@@ -50,6 +53,18 @@ class CodeGen {
   fast::Expression* Expression(int depth = 0);
   fast::Expression* ObjectLiteral(int depth = 0);
   fast::Expression* ArrayLiteral(int depth = 0);
+  // The elements of a new array: `value` at a random position among `count`
+  // literals. Each literal is a hole with the probability `hole_chance`.
+  // Writes the position of `value`. The literals have no side effects if the
+  // context has `cannot_throw`.
+  std::vector<fast::Expression*> LiteralsAround(fast::Expression* value,
+                                                int count, double hole_chance,
+                                                size_t* position);
+  // A new object literal with `value` under `key`, among `count` literals
+  // under new keys. The literals have no side effects if the context has
+  // `cannot_throw`.
+  fast::Expression* ObjectAround(fast::Expression* value, std::string_view key,
+                                 int count);
   // A function or arrow expression with a generated body. If
   // `parameter_types` is not null, the parameters get types (see
   // Parameters()), and their types go to `parameter_types`.
@@ -82,8 +97,76 @@ class CodeGen {
   fast::Expression* Callable();
   // Something with properties: an object-ish variable or a literal.
   fast::Expression* ObjectLike();
+
+  // --- function values (codegen_callable.cc) ---------------------------------
+
+  // A builtin function of the model as a value.
+  struct BuiltinValue {
+    // `Math.max`, `parseInt` or `Array.prototype.at`. It is nullptr if the
+    // model has no function.
+    fast::Expression* expression = nullptr;
+    BuiltinFunction function;
+    // The type of `this` that a prototype method needs, or kUnknown.
+    JsType receiver = JsType::kUnknown;
+  };
+  // A random builtin function. If `result` is not kUnknown, most of the
+  // functions return this type.
+  BuiltinValue BuiltinFunctionValue(JsType result = JsType::kUnknown);
+  // A builtin constructor of the model that needs no arguments, for a super
+  // class or for Reflect.construct.
+  fast::Expression* BuiltinConstructor();
+  // `o.m` for a method that the program gave a visible variable, or nullptr.
+  fast::Expression* VisibleMethod();
+  // `callable.bind(receiver, ...)`. If `builtin` is not null, it describes
+  // `callable`, and the receiver and the arguments follow its signature.
+  fast::Expression* BoundFunction(fast::Expression* callable,
+                                  const BuiltinValue* builtin = nullptr);
+  // `new Proxy(callable, {})`, sometimes with a forwarding apply trap.
+  fast::Expression* FunctionProxy(fast::Expression* callable);
+
+  // --- protocol hooks (codegen_callable.cc) ----------------------------------
+  //
+  // The specification only needs IsCallable for a hook: GetMethod reads the
+  // symbols, `return` and `throw`. `next`, `then`, `valueOf`, `toString` and
+  // the accessors of a descriptor have checks of their own. Thus a hook can be
+  // a bound function, a proxy or a builtin function too. A species is an
+  // exception, because it needs IsConstructor.
+
+  // What another callable must do.
+  enum class HookWork {
+    kAny,   // any function can take the place of the new function
+    kKeep,  // the new function still runs, behind a wrapper
+  };
+  // `function`, or with the probability codegen.hook.other_callable_chance
+  // another callable. That is a bound function or a proxy around `function`,
+  // a visible function, a builtin function, or a method of another object.
+  // `result` is the type that the protocol expects (see HookResult). If
+  // `foreign` is not null, it becomes true if `function` does not run. The
+  // protocol can then fail with a TypeError.
+  fast::Expression* HookCallable(fast::Expression* function,
+                                 JsType result = JsType::kUnknown,
+                                 HookWork work = HookWork::kAny,
+                                 bool* foreign = nullptr);
+  // The property of an object literal that holds the hook `function`. It is
+  // a method, or a data property for another callable of HookCallable().
+  fast::Property* HookProperty(fast::Expression* key, bool computed,
+                               fast::FunctionExpression* function,
+                               JsType result = JsType::kUnknown,
+                               HookWork work = HookWork::kAny,
+                               bool* foreign = nullptr);
+  fast::Property* HookProperty(std::string_view name,
+                               fast::FunctionExpression* function,
+                               JsType result = JsType::kUnknown,
+                               HookWork work = HookWork::kAny,
+                               bool* foreign = nullptr);
+  // The type that a protocol expects from the hook `name` ("next",
+  // "valueOf", "Symbol.iterator" or "iterator"), or kUnknown.
+  static JsType HookResult(std::string_view name);
   // An assignment target: a mutable variable or a member of an object.
-  fast::Expression* Target();
+  fast::Expression* Target(bool allow_namespace_tail = false);
+  // Probability that a strict mutation keeps a module namespace under a try
+  // block instead of redirecting.
+  static double NamespaceMutationTailChance();
   // `object.name` or `object[expr]` depending on the name.
   fast::Expression* Property(fast::Expression* object, std::string_view name);
   fast::Expression* Property(fast::Expression* object);  // random name
@@ -108,7 +191,8 @@ class CodeGen {
                                               int depth = 1);
   // A new object of a builtin type of the model (`new DataView(buf)`,
   // `Temporal.PlainDate.from(...)`, `[].values()`), or nullptr.
-  fast::Expression* Instance(JsType type, int depth = 1);
+  fast::Expression* Instance(JsType type, int depth = 1,
+                             std::string_view hint = {});
   // `Name`, or `A.B` for a dotted global of the model (`Temporal.PlainDate`).
   fast::Expression* GlobalPath(std::string_view path);
   // A visible variable whose type has methods of its own in the model (not
@@ -163,6 +247,8 @@ class CodeGen {
                                           int max_args = 3);
   // Wraps an expression in a statement.
   fast::Statement* Stmt(fast::Expression* e) { return mk::ExprStmt(tree(), e); }
+  // True if `name` has no binding in scope and no enclosing dynamic scope.
+  bool ImplicitGlobalAllowed(std::string_view name);
 
   // Operator tables.
   static fast::BinaryOp RandomArithmeticOp(Random& rng);
@@ -171,6 +257,13 @@ class CodeGen {
   static fast::UnaryOp RandomUnaryOp(Random& rng);
   static fast::AssignOp RandomCompoundAssignOp(Random& rng);
   static fast::LogicalOp RandomLogicalOp(Random& rng);
+
+  // Valid-by-construction regular expression helpers shared with mutators.
+  static std::string RandomRegExpFlags(Random& rng);
+  static std::string RandomRegExpPattern(Random& rng, bool unicode, bool sets);
+  // A short pattern piece without capturing groups or backreferences, safe to
+  // combine with an existing pattern of the same `unicode` and `sets` mode.
+  static std::string RandomRegExpPiece(Random& rng, bool unicode, bool sets);
 
  private:
   struct ExprDepthGuard {
@@ -191,15 +284,15 @@ class CodeGen {
   // uses `name`. With `hoists` (a `var`), the statements of the tree block
   // count even inside nested generated code.
   bool NameIsFreeHere(std::string_view name, bool hoists);
-  // True if `x = v;` with this name creates a global property: no binding
-  // of the name is in scope, and no scope is dynamic.
-  bool ImplicitGlobalAllowed(std::string_view name);
 
   GenContext& ctx_;
 };
 
 // True for names usable as `obj.name` without quoting.
 bool IsIdentifierName(std::string_view name);
+
+// True if `value` is an exact signed 32-bit integer, excluding `-0`.
+bool IsInt32Number(double value);
 
 }  // namespace redline
 

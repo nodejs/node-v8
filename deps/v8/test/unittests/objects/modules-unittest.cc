@@ -5,7 +5,9 @@
 #include "include/v8-data.h"
 #include "include/v8-external.h"
 #include "include/v8-function.h"
+#include "src/api/api-inl.h"
 #include "src/flags/flags.h"
+#include "src/objects/module.h"
 #include "test/common/flag-utils.h"
 #include "test/unittests/test-utils.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -1028,6 +1030,7 @@ TEST_F(ModuleTest, TerminateExecutionTopLevelAwaitSync) {
   CHECK(try_catch.HasTerminated());
   CHECK_EQ(module->GetStatus(), Module::kErrored);
   CHECK_EQ(module->GetException(), v8::Null(isolate()));
+  isolate()->CancelTerminateExecution();
 }
 
 TEST_F(ModuleTest, TerminateExecutionTopLevelAwaitAsync) {
@@ -1078,6 +1081,7 @@ TEST_F(ModuleTest, TerminateExecutionTopLevelAwaitAsync) {
   // The termination exception doesn't trigger the module's
   // catch handler, so the module isn't transitioned to kErrored.
   CHECK_EQ(module->GetStatus(), Module::kEvaluated);
+  isolate()->CancelTerminateExecution();
 }
 
 static v8::Global<Module> async_leaf_module_global;
@@ -1217,6 +1221,65 @@ TEST_F(ModuleTest, IsGraphAsyncTopLevelAwait) {
   cycle_self_module_global.Reset();
   cycle_one_module_global.Reset();
   cycle_two_module_global.Reset();
+}
+
+static v8::Global<Module> deep_chain_prev_module;
+MaybeLocal<Module> ResolveCallbackForDeepChain(
+    Local<Context> context, Local<String> specifier,
+    Local<FixedArray> import_attributes, Local<Module> referrer) {
+  Isolate* isolate = Isolate::GetCurrent();
+  String::Utf8Value name(isolate, specifier);
+  CHECK_EQ(0, strcmp(*name, "./prev.js"));
+  return deep_chain_prev_module.Get(isolate);
+}
+
+TEST_F(ModuleTest, ReadyForSyncExecutionDeepGraphLinkedBottomUp) {
+  // Instantiating each module of a chain after the module it imports keeps
+  // instantiation shallow, as it stops at already linked modules, but the
+  // graph of the last module is as deep as the whole chain.
+  constexpr size_t kChainLength = 100000;
+  HandleScope scope(isolate());
+
+  Local<String> origin_name = NewString("m.js");
+  Local<String> link_source = NewString("import './prev.js';");
+  auto compile_and_instantiate = [&](Local<String> source_text) {
+    ScriptCompiler::Source source(source_text,
+                                  ModuleOrigin(origin_name, isolate()));
+    Local<Module> module =
+        ScriptCompiler::CompileModule(isolate(), &source).ToLocalChecked();
+    CHECK(module->InstantiateModule(context(), ResolveCallbackForDeepChain)
+              .FromJust());
+    return module;
+  };
+  auto build_chain = [&](const char* leaf_source) {
+    deep_chain_prev_module.Reset(
+        isolate(), compile_and_instantiate(NewString(leaf_source)));
+    for (size_t i = 1; i < kChainLength; ++i) {
+      HandleScope inner_scope(isolate());
+      Local<Module> next = compile_and_instantiate(link_source);
+      deep_chain_prev_module.Reset(isolate(), next);
+    }
+    Local<Module> root = deep_chain_prev_module.Get(isolate());
+    deep_chain_prev_module.Reset();
+    return root;
+  };
+  auto ready_for_sync_execution = [&](Local<Module> module) {
+    return v8::Utils::OpenDirectHandle(*module)->ReadyForSyncExecution(
+        i_isolate());
+  };
+
+  {
+    HandleScope chain_scope(isolate());
+    CHECK(ready_for_sync_execution(build_chain("")));
+  }
+
+  // Put the top-level await at the bottom of the chain so the whole chain
+  // must be traversed before returning false, regardless of visiting order.
+  {
+    HandleScope chain_scope(isolate());
+    CHECK(
+        !ready_for_sync_execution(build_chain("await new Promise(() => {});")));
+  }
 }
 
 bool resolve_source_return_object_invoked = false;
@@ -2114,6 +2177,169 @@ TEST_F(ModuleTest, ErroredSyntheticModuleDependency) {
 
   errored_synthetic_dependency.Reset();
   isolate()->SetPromiseRejectCallback(nullptr);
+}
+
+#if defined(V8_ENABLE_MAGLEV) || defined(V8_ENABLE_TURBOFAN)
+struct DisableConcurrentRecompilation {
+  i::FlagScope<bool> concurrent_recompilation{
+      &i::v8_flags.concurrent_recompilation, false};
+};
+
+class SyncModuleContextSpecializationTest
+    : private DisableConcurrentRecompilation,
+      public v8::TestWithContext {
+ protected:
+  // Two modules with identical text and origin share a SharedFunctionInfo via
+  // the script compilation cache, so the eval cache reuses the eval JSFunction
+  // across distinct ModuleContexts. Optimizing it in the first instance must
+  // not specialize it to the first ModuleContext and bypass TDZ in the second.
+  void RunEvalTdzTest(const char* resource_name, i::CodeKind tier) {
+    if (i::v8_flags.jitless || i::v8_flags.disable_optimizing_compilers) return;
+    i::FlagScope<bool> specialize_scope(
+        &i::v8_flags.always_specialize_for_script_context, true);
+#ifdef V8_ENABLE_MAGLEV
+    i::FlagScope<bool> maglev_scope(&i::v8_flags.maglev,
+                                    tier == i::CodeKind::MAGLEV);
+#endif
+    i::FlagScope<bool> turbolev_scope(&i::v8_flags.turbolev, false);
+#ifdef V8_ENABLE_TURBOFAN
+    i::FlagScope<bool> turbofan_scope(&i::v8_flags.turbofan,
+                                      tier == i::CodeKind::TURBOFAN_JS);
+#endif
+    i::FlagScope<int> feedback_scope(
+        &i::v8_flags.invocation_count_for_feedback_allocation, 0);
+    i::FlagScope<int> maglev_count_scope(
+        &i::v8_flags.invocation_count_for_maglev, 5);
+    i::FlagScope<int> turbofan_count_scope(
+        &i::v8_flags.invocation_count_for_turbofan, 5);
+
+    const char* kSource =
+        "function readViaEval() { return eval('tdzConst'); }\n"
+        "if (globalThis.phase === 1) {\n"
+        "  globalThis.phase = 2;\n"
+        "} else {\n"
+        "  readViaEval();\n"
+        "}\n"
+        "const tdzConst = 42;\n"
+        "if (globalThis.phase === 2) {\n"
+        "  for (let i = 0; i < 20; ++i) readViaEval();\n"
+        "}\n";
+
+    HandleScope scope(isolate());
+    Local<Object> global = context()->Global();
+    CHECK(global->Set(context(), NewString("phase"), Int32::New(isolate(), 1))
+              .FromJust());
+
+    auto compile_and_eval = [&]() {
+      ScriptOrigin origin = ModuleOrigin(NewString(resource_name), isolate());
+      ScriptCompiler::Source source(NewString(kSource), origin);
+      Local<Module> module =
+          ScriptCompiler::CompileModule(isolate(), &source).ToLocalChecked();
+      CHECK(module->InstantiateModule(context(), ResolveCallback).FromJust());
+      module->Evaluate(context()).ToLocalChecked();
+      return module;
+    };
+
+    Local<Module> first = compile_and_eval();
+    ASSERT_EQ(Module::kEvaluated, first->GetStatus());
+
+    Local<Module> second = compile_and_eval();
+    ASSERT_EQ(Module::kErrored, second->GetStatus());
+    Local<Object> exception = second->GetException().As<Object>();
+    EXPECT_TRUE(exception->GetConstructorName()->StrictEquals(
+        NewString("ReferenceError")));
+  }
+};
+
+#ifdef V8_ENABLE_MAGLEV
+TEST_F(SyncModuleContextSpecializationTest,
+       EvalCacheDoesNotReuseStaleModuleContextInMaglev) {
+  RunEvalTdzTest("stale-module-context-maglev.js", i::CodeKind::MAGLEV);
+}
+#endif
+
+#ifdef V8_ENABLE_TURBOFAN
+TEST_F(SyncModuleContextSpecializationTest,
+       EvalCacheDoesNotReuseStaleModuleContextInTurboFan) {
+  RunEvalTdzTest("stale-module-context-turbofan.js", i::CodeKind::TURBOFAN_JS);
+}
+#endif
+#endif  // defined(V8_ENABLE_MAGLEV) || defined(V8_ENABLE_TURBOFAN)
+
+TEST_F(ModuleTest, ModuleNamespaceGetOwnPropertyNamesOnlyEnumerableTdz) {
+  HandleScope scope(isolate());
+
+  auto instantiate = [&](const char* name, const char* src) {
+    ScriptOrigin origin = ModuleOrigin(NewString(name), isolate());
+    ScriptCompiler::Source source(NewString(src), origin);
+    Local<Module> mod =
+        ScriptCompiler::CompileModule(isolate(), &source).ToLocalChecked();
+    CHECK(mod->InstantiateModule(context(), ResolveCallback).FromJust());
+    return mod;
+  };
+
+  auto expect_tdz_reference_error = [&](Local<Object> ns,
+                                        v8::PropertyFilter filter,
+                                        const char* expected_msg) {
+    v8::TryCatch try_catch(isolate());
+    EXPECT_TRUE(ns->GetOwnPropertyNames(context(), filter).IsEmpty());
+    ASSERT_TRUE(try_catch.HasCaught());
+    Local<Object> ex = try_catch.Exception().As<Object>();
+    EXPECT_TRUE(
+        ex->GetConstructorName()->StrictEquals(NewString("ReferenceError")));
+    String::Utf8Value msg(isolate(), try_catch.Message()->Get());
+    EXPECT_NE(std::string(*msg).find(expected_msg), std::string::npos) << *msg;
+  };
+
+  // Subcase 1: Both element export "0" and named export "y" are in TDZ.
+  {
+    Local<Module> mod =
+        instantiate("tdz-elem-and-named.mjs",
+                    "let z = 2; export { z as \"0\" }; export let y = 1;");
+    Local<Object> ns = mod->GetModuleNamespace().As<Object>();
+
+    // ONLY_ENUMERABLE without SKIP_SYMBOLS must still check TDZ.
+    expect_tdz_reference_error(ns, v8::ONLY_ENUMERABLE,
+                               "Cannot access '0' before initialization");
+
+    // Non-enumerability-checking or non-matching filters must not throw TDZ.
+    Local<v8::Array> all_keys =
+        ns->GetOwnPropertyNames(context(), v8::ALL_PROPERTIES).ToLocalChecked();
+    EXPECT_GE(all_keys->Length(), 2u);
+    Local<v8::Array> skip_strings =
+        ns->GetOwnPropertyNames(
+              context(), static_cast<v8::PropertyFilter>(v8::ONLY_ENUMERABLE |
+                                                         v8::SKIP_STRINGS))
+            .ToLocalChecked();
+    EXPECT_EQ(skip_strings->Length(), 0u);
+    Local<v8::Array> only_configurable =
+        ns->GetOwnPropertyNames(
+              context(), static_cast<v8::PropertyFilter>(v8::ONLY_ENUMERABLE |
+                                                         v8::ONLY_CONFIGURABLE))
+            .ToLocalChecked();
+    EXPECT_EQ(only_configurable->Length(), 0u);
+
+    mod->Evaluate(context()).ToLocalChecked();
+    Local<v8::Array> enum_keys =
+        ns->GetOwnPropertyNames(context(), v8::ONLY_ENUMERABLE)
+            .ToLocalChecked();
+    EXPECT_EQ(enum_keys->Length(), 2u);
+  }
+
+  // Subcase 2: Only named export "y" is in TDZ.
+  {
+    Local<Module> mod = instantiate("tdz-named-only.mjs", "export let y = 1;");
+    Local<Object> ns = mod->GetModuleNamespace().As<Object>();
+
+    expect_tdz_reference_error(ns, v8::ONLY_ENUMERABLE,
+                               "Cannot access 'y' before initialization");
+
+    mod->Evaluate(context()).ToLocalChecked();
+    Local<v8::Array> enum_keys =
+        ns->GetOwnPropertyNames(context(), v8::ONLY_ENUMERABLE)
+            .ToLocalChecked();
+    EXPECT_EQ(enum_keys->Length(), 1u);
+  }
 }
 
 }  // anonymous namespace

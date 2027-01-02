@@ -33,8 +33,8 @@ namespace {
   {0x2028, '2', '8', '.', '1', '2', '3', '4', '5', '6', '7', '8', '9'}
 #define TWO_BYTE_ARRAY_LENGTH 13
 
-// Adapted from cctest/test-api.cc, and
-// test/cctest/heap/test-external-string-tracker.cc.
+// Adapted from test/unittests/api/api-unittest.cc and
+// test/unittests/heap/external-string-tracker-unittest.cc.
 class TestOneByteResource : public v8::String::ExternalOneByteStringResource {
  public:
   explicit TestOneByteResource(const char* data)
@@ -51,7 +51,7 @@ class TestOneByteResource : public v8::String::ExternalOneByteStringResource {
   size_t length_;
 };
 
-// Adapted from cctest/test-api.cc.
+// Adapted from test/unittests/api/api-unittest.cc.
 class TestTwoByteResource : public v8::String::ExternalStringResource {
  public:
   explicit TestTwoByteResource(uint16_t* data) : data_(data), length_(0) {
@@ -205,8 +205,6 @@ TEST_F(ConcurrentStringTest, InspectTwoByteExternalizing) {
 TEST_F(ConcurrentStringTest, InspectOneByteExternalizing_ThinString) {
   // We will not create a thin string if single_generation is turned on.
   if (v8_flags.single_generation) return;
-  // We don't create ThinStrings immediately when using the forwarding table.
-  if (v8_flags.always_use_string_forwarding_table) return;
   std::unique_ptr<PersistentHandles> ph = i_isolate()->NewPersistentHandles();
 
   auto factory = i_isolate()->factory();
@@ -267,8 +265,6 @@ TEST_F(ConcurrentStringTest, InspectOneByteExternalizing_ThinString) {
 TEST_F(ConcurrentStringTest, InspectTwoByteExternalizing_ThinString) {
   // We will not create a thin string if single_generation is turned on.
   if (v8_flags.single_generation) return;
-  // We don't create ThinStrings immediately when using the forwarding table.
-  if (v8_flags.always_use_string_forwarding_table) return;
   std::unique_ptr<PersistentHandles> ph = i_isolate()->NewPersistentHandles();
 
   auto factory = i_isolate()->factory();
@@ -323,6 +319,52 @@ TEST_F(ConcurrentStringTest, InspectTwoByteExternalizing_ThinString) {
   EXPECT_TRUE(IsThinString(*thin_string));
 
   thread->Join();
+}
+
+// Inspect nested unflattened and flattened ConsStrings from a background
+// thread.
+TEST_F(ConcurrentStringTest, InspectConsString) {
+  Factory* factory = i_isolate()->factory();
+  HandleScope handle_scope(i_isolate());
+
+  // Combined length must be >= ConsString::kMinLength (13).
+  DirectHandle<String> part1 = factory->NewStringFromAsciiChecked("28.1234");
+  DirectHandle<String> part2 = factory->NewStringFromAsciiChecked("567890");
+  DirectHandle<String> inner =
+      factory->NewConsString(part1, part2).ToHandleChecked();
+  EXPECT_TRUE(IsConsString(*inner));
+  EXPECT_FALSE(inner->IsFlat());
+
+  DirectHandle<String> part3 = factory->NewStringFromAsciiChecked("0");
+  DirectHandle<String> cons_string =
+      factory->NewConsString(inner, part3).ToHandleChecked();
+  EXPECT_TRUE(IsConsString(*cons_string));
+  EXPECT_FALSE(cons_string->IsFlat());
+
+  std::vector<uint16_t> chars;
+  for (uint32_t i = 0; i < cons_string->length(); ++i) {
+    chars.push_back(cons_string->Get(i));
+  }
+
+  auto inspect_on_background_thread = [&]() {
+    std::unique_ptr<PersistentHandles> ph = i_isolate()->NewPersistentHandles();
+    Handle<String> persistent_string = ph->NewHandle(cons_string);
+    base::Semaphore sema_started(0);
+    ConcurrentStringThread thread(i_isolate(), persistent_string, std::move(ph),
+                                  &sema_started, chars);
+    EXPECT_TRUE(thread.Start());
+    sema_started.Wait();
+    thread.Join();
+  };
+
+  inspect_on_background_thread();
+
+  // Flatten in place, leaving a flattened ConsString whose second() is empty.
+  String::Flatten(i_isolate(), cons_string);
+  EXPECT_TRUE(IsConsString(*cons_string));
+  EXPECT_TRUE(cons_string->IsFlat());
+
+  inspect_on_background_thread();
 }
 
 }  // anonymous namespace

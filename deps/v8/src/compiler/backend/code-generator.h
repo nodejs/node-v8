@@ -103,7 +103,7 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 
 #if V8_ENABLE_WEBASSEMBLY
   base::UniqueArray<uint8_t> GenerateWasmDeoptimizationData();
-  base::UniqueArray<uint8_t> GenerateWasmEffectHandlers();
+  base::UniqueArray<wasm::EffectHandlerEntry> GenerateWasmEffectHandlers();
 #endif
 
   base::UniqueArray<uint8_t> GetSourcePositionTable();
@@ -126,10 +126,10 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   void AssembleSourcePosition(Instruction* instr);
   void AssembleSourcePosition(SourcePosition source_position);
 
-  // Record a safepoint with the given pointer map. When pc_offset is 0, then
-  // the current pc is used to define the safepoint. Otherwise the provided
-  // pc_offset is used.
-  void RecordSafepoint(ReferenceMap* references, int pc_offset = 0);
+  // Record a safepoint with the instruction's tagged spill slots. When
+  // pc_offset is 0, then the current pc is used to define the safepoint.
+  // Otherwise the provided pc_offset is used.
+  void RecordSafepoint(const Instruction* instr, int pc_offset = 0);
   // In special cases (such as stack checks before initializing the frame),
   // tagged slots are not yet initialized and hence not safe to visit, so any
   // safepoints should not include them.
@@ -199,6 +199,11 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
                                     const InstructionBlock* block);
   void AssembleGaps(Instruction* instr);
 
+  // Returns true if {instr}, a compare, is the first code of a block whose
+  // only predecessor ends by branching on the same compare, so that the flags
+  // already hold its result and the compare can be skipped.
+  bool FlagsAlreadySet(Instruction* instr);
+
   // Compute branch info from given instruction. Returns a valid rpo number
   // if the branch is redundant, the returned rpo number point to the target
   // basic block.
@@ -219,6 +224,11 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
                                        size_t frame_state_offset,
                                        size_t immediate_args_count,
                                        OutputFrameStateCombine state_combine);
+#if V8_ENABLE_WEBASSEMBLY
+  // Returns the entry of a lazily created out-of-line abort shared by all Wasm
+  // signature checks in this code object, or nullptr without the sandbox.
+  Label* WasmSignatureMismatchLabel();
+#endif  // V8_ENABLE_WEBASSEMBLY
 
   // ===========================================================================
   // ============= Architecture-specific code generation methods. ==============
@@ -239,17 +249,17 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   void AssembleArchTrap(Instruction* instr, FlagsCondition condition);
   void AssembleArchConditionalTrap(Instruction* instr,
                                    FlagsCondition condition);
-#endif  // V8_ENABLE_WEBASSEMBLY
 #if V8_TARGET_ARCH_X64
-  void AssembleArchBinarySearchSwitchRange(
-      Register input, RpoNumber def_block, std::pair<int32_t, Label*>* begin,
-      std::pair<int32_t, Label*>* end, std::optional<int32_t>& last_cmp_value);
-#else
+  void AssembleFramelessWasmFXCall(Instruction* instr, Address wasm_code,
+                                   RelocInfo::Mode rmode,
+                                   Register return_pc_reg);
+#endif  // V8_TARGET_ARCH_X64
+#endif  // V8_ENABLE_WEBASSEMBLY
+  // Emits checks for [begin, end), falling through when no case matches.
   void AssembleArchBinarySearchSwitchRange(Register input, RpoNumber def_block,
                                            std::pair<int32_t, Label*>* begin,
                                            std::pair<int32_t, Label*>* end);
-#endif  // V8_TARGET_ARCH_X64
-  void AssembleArchBinarySearchSwitch(Instruction* instr);
+  void AssembleArchBinarySearchSwitch(Register input, Instruction* instr);
   void AssembleArchTableSwitch(Instruction* instr);
 
   // Generates code to check whether the {kJavaScriptCallCodeStartRegister}
@@ -415,19 +425,13 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 
 #if V8_ENABLE_WEBASSEMBLY
   struct EffectHandlerInfo {
-    wasm::EffectHandlerTagIndex tag_and_kind;
-    Label* handler;
-    int pc_offset;
-    wasm::CanonicalTypeIndex sig;
+    Label* handler = nullptr;
+    wasm::EffectHandlerTagIndex tag_and_kind{};
+    int pc_offset = -1;
+    // Canonical signature of the suspended continuation (Invalid for switch).
+    wasm::CanonicalTypeIndex cont_sig = wasm::CanonicalTypeIndex::Invalid();
 
     bool is_switch() const { return tag_and_kind.is_switch(); }
-
-    EffectHandlerInfo(wasm::EffectHandlerTagIndex tag_index, Label* handler,
-                      int pc_offset, wasm::CanonicalTypeIndex sig)
-        : tag_and_kind(tag_index),
-          handler(handler),
-          pc_offset(pc_offset),
-          sig(sig) {}
   };
 #endif
 
@@ -499,6 +503,7 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 #if V8_ENABLE_WEBASSEMBLY
   ZoneVector<trap_handler::TrappingInstructionData> trapping_instructions_;
   ZoneVector<EffectHandlerInfo> effect_handlers_;
+  OutOfLineCode* ool_wasm_signature_mismatch_ = nullptr;
 #endif  // V8_ENABLE_WEBASSEMBLY
   CodeGenResult result_;
   ZoneVector<int> block_starts_;

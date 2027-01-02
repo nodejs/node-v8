@@ -7,6 +7,7 @@
 // bodies inside the structure come from the other generators.
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "experimental/redline/core/ast_builder.h"
 #include "experimental/redline/core/tunable.h"
 #include "experimental/redline/generators/shapes_generators.h"
+#include "include/v8-value-serializer-version.h"
 
 namespace redline {
 
@@ -59,11 +61,13 @@ Expression* WellKnownSymbol(Tree* t, std::string_view name) {
 // A name from the first `size` names of a small shared pool, like Fuzzilli's
 // custom property names (JavaScriptEnvironment.swift:307). Objects that use
 // names of one small pool often share maps and transitions.
+constexpr std::string_view kPoolNames[] = {"a", "b", "c", "d",
+                                           "e", "f", "g", "h"};
+
 std::string_view PoolName(Random& r, int size) {
-  static constexpr std::string_view kPool[] = {"a", "b", "c", "d",
-                                               "e", "f", "g", "h"};
-  constexpr int kPoolSize = sizeof(kPool) / sizeof(kPool[0]);
-  return kPool[r.Index(static_cast<size_t>(std::clamp(size, 1, kPoolSize)))];
+  constexpr int kPoolSize = static_cast<int>(std::size(kPoolNames));
+  return kPoolNames[r.Index(
+      static_cast<size_t>(std::clamp(size, 1, kPoolSize)))];
 }
 
 // --- RegExpPaths ------------------------------------------------------------
@@ -87,12 +91,91 @@ REDLINE_TUNABLE(kRegExpPathsMaxStatements,
                 "generators.RegExpPaths.max_statements", 3, 1, 16,
                 "most generated statements after the regexp call, and in a "
                 "replacer function");
+REDLINE_TUNABLE(
+    kRegExpPathsCoercionChance, "generators.RegExpPaths.coercion_chance", 0.25,
+    0, 1,
+    "probability that a regexp method argument is an object with a coercion "
+    "hook");
+REDLINE_TUNABLE(
+    kRegExpPathsToPrimitiveChance, "generators.RegExpPaths.to_primitive_chance",
+    0.3, 0, 1,
+    "probability that a coercion hook uses Symbol.toPrimitive instead of "
+    "toString or valueOf");
+REDLINE_TUNABLE(
+    kRegExpPathsHookUpdateLastIndexChance,
+    "generators.RegExpPaths.hook_update_last_index_chance", 0.5, 0, 1,
+    "probability that a coercion hook updates lastIndex on the regexp");
 
-// The replacement argument of Symbol.replace (V8CommonProfile.swift:713-738):
-// a string, a pattern with `$` substitutions or a function.
-Expression* RegExpReplacement(GenContext& ctx, CodeGen& cg) {
+enum class CoercionKind { kString, kNumber };
+
+// Edge-case `lastIndex` value (`V8CommonProfile.swift:654-675`).
+Expression* RegExpLastIndex(GenContext& ctx) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
+  if (r.Chance(kRegExpPathsEdgeLastIndexChance())) {
+    static constexpr double kLastIndex[] = {
+        -1,           0,           1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 2147483647.0,
+        2147483648.0, 4294967296.0};
+    return mk::Num(
+        t, kLastIndex[r.Index(sizeof(kLastIndex) / sizeof(kLastIndex[0]))]);
+  }
+  switch (r.Index(3)) {
+    case 0:
+      return mk::Undefined(t);
+    case 1:
+      return mk::Id(t, "NaN");
+    default:
+      return mk::Str(t, "Not a Number");
+  }
+}
+
+// Object with a `toString`, `valueOf`, or `Symbol.toPrimitive` hook.
+// The hook runs generated statements and can update `re.lastIndex`.
+Expression* RegExpCoercionObject(GenContext& ctx, std::string_view re,
+                                 CoercionKind kind,
+                                 std::string_view return_var = {}) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  GenContext nested = ctx.Nested(true, false, false, false);
+  nested.syntax.in_method = true;
+  const bool to_primitive = r.Chance(kRegExpPathsToPrimitiveChance());
+  std::vector<std::string_view> params;
+  if (to_primitive) {
+    params.push_back(ctx.builder.FreshName("hint"));
+    nested.Declare(params.back(), JsType::kString);
+  }
+  CodeGen inner(nested);
+  Statements body =
+      inner.Body(nested, r.SmallCount(kRegExpPathsMaxStatements.AsInt()));
+  if (r.Chance(kRegExpPathsHookUpdateLastIndexChance())) {
+    body.push_back(
+        inner.Stmt(mk::Assign(t, mk::Member(t, mk::Id(t, re), "lastIndex"),
+                              RegExpLastIndex(nested))));
+  }
+  Expression* result =
+      !return_var.empty()
+          ? static_cast<Expression*>(mk::Id(t, return_var))
+          : (kind == CoercionKind::kString ? inner.String() : inner.Integer());
+  body.push_back(mk::Return(t, result));
+  FunctionExpression* fn = mk::Function(t, "", params, std::move(body));
+  if (!to_primitive) {
+    const char* name = kind == CoercionKind::kString ? "toString" : "valueOf";
+    return mk::Object(t, {mk::Method(t, name, fn)});
+  }
+  Property* hook = mk::Prop(t, WellKnownSymbol(t, "toPrimitive"), fn, true);
+  hook->method = true;
+  return mk::Object(t, {hook});
+}
+
+// The replacement argument of `Symbol.replace`: a string, a pattern with `$`
+// substitutions, a function, or a coercible object.
+Expression* RegExpReplacement(GenContext& ctx, CodeGen& cg,
+                              std::string_view re) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  if (r.Chance(kRegExpPathsCoercionChance())) {
+    return RegExpCoercionObject(ctx, re, CoercionKind::kString);
+  }
   switch (r.Index(3)) {
     case 0:
       return cg.String();
@@ -128,15 +211,19 @@ Expression* RegExpMethodCall(GenContext& ctx, CodeGen& cg, std::string_view re,
                              std::string_view subject) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
+  Expression* subject_arg =
+      r.Chance(kRegExpPathsCoercionChance())
+          ? RegExpCoercionObject(ctx, re, CoercionKind::kString, subject)
+          : static_cast<Expression*>(mk::Id(t, subject));
   auto symbol_call = [&](std::string_view symbol,
                          std::vector<Expression*> args) -> Expression* {
-    args.insert(args.begin(), mk::Id(t, subject));
+    args.insert(args.begin(), subject_arg);
     return mk::Call(t, mk::Index(t, mk::Id(t, re), WellKnownSymbol(t, symbol)),
                     std::move(args));
   };
   switch (r.Index(7)) {
     case 0:
-      return mk::CallMethod(t, mk::Id(t, re), "exec", {mk::Id(t, subject)});
+      return mk::CallMethod(t, mk::Id(t, re), "exec", {subject_arg});
     case 1:
       return symbol_call("match", {});
     case 2: {
@@ -147,12 +234,14 @@ Expression* RegExpMethodCall(GenContext& ctx, CodeGen& cg, std::string_view re,
       return it;
     }
     case 3:
-      return symbol_call("replace", {RegExpReplacement(ctx, cg)});
+      return symbol_call("replace", {RegExpReplacement(ctx, cg, re)});
     case 4:
       return symbol_call("search", {});
     case 5: {
       Expression* limit = nullptr;
-      if (!r.Chance(kRegExpPathsSplitNumericLimitChance())) {
+      if (r.Chance(kRegExpPathsCoercionChance())) {
+        limit = RegExpCoercionObject(ctx, re, CoercionKind::kNumber);
+      } else if (!r.Chance(kRegExpPathsSplitNumericLimitChance())) {
         limit = mk::Str(t, "not a number");
       } else if (r.Coin()) {
         limit = mk::Undefined(t);
@@ -162,14 +251,17 @@ Expression* RegExpMethodCall(GenContext& ctx, CodeGen& cg, std::string_view re,
       return symbol_call("split", {limit});
     }
     default:
-      return mk::CallMethod(t, mk::Id(t, re), "test", {mk::Id(t, subject)});
+      return mk::CallMethod(t, mk::Id(t, re), "test", {subject_arg});
   }
 }
 
 // Fuzzilli's V8RegExpFuzzer (V8CommonProfile.swift:644-792). A function makes
 // a regexp, sets an edge-case lastIndex and calls one regexp method in a try
-// block. The program calls the function twice on the fast path. Then it calls
-// the function once more under %SetForceSlowPath(true).
+// block. Unlike `V8RegExpFuzzer`, it can also wrap the subject, the
+// `Symbol.replace` replacement, and the `Symbol.split` limit in coercion
+// objects that can update `lastIndex`. The program calls the function twice on
+// the fast path. Then it calls the function once more under
+// `%SetForceSlowPath(true)`.
 GEN(RegExpPaths) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
@@ -182,29 +274,8 @@ GEN(RegExpPaths) {
   body.push_back(mk::Const(t, re, f_cg.RegExp()));
   f_ctx.Declare(re, JsType::kRegExp, true);
 
-  // V8CommonProfile.swift:654-675.
-  Expression* last_index = nullptr;
-  if (r.Chance(kRegExpPathsEdgeLastIndexChance())) {
-    static const double kLastIndex[] = {
-        -1,           0,           1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 2147483647.0,
-        2147483648.0, 4294967296.0};
-    last_index = mk::Num(
-        t, kLastIndex[r.Index(sizeof(kLastIndex) / sizeof(kLastIndex[0]))]);
-  } else {
-    switch (r.Index(3)) {
-      case 0:
-        last_index = mk::Undefined(t);
-        break;
-      case 1:
-        last_index = mk::Id(t, "NaN");
-        break;
-      default:
-        last_index = mk::Str(t, "Not a Number");
-        break;
-    }
-  }
-  body.push_back(f_cg.Stmt(
-      mk::Assign(t, mk::Member(t, mk::Id(t, re), "lastIndex"), last_index)));
+  body.push_back(f_cg.Stmt(mk::Assign(
+      t, mk::Member(t, mk::Id(t, re), "lastIndex"), RegExpLastIndex(f_ctx))));
 
   // V8CommonProfile.swift:646 and :677-683.
   std::string_view subject = ctx.builder.FreshName("s");
@@ -244,6 +315,10 @@ GEN(RegExpPaths) {
 
 // --- SerializerRoundTrip ----------------------------------------------------
 
+// The serializer header holds 1 version tag byte and 1 version number byte.
+constexpr int kSerializerHeaderBytes = 2;
+static_assert(v8::CurrentValueSerializerFormatVersion() < 128);
+
 REDLINE_TUNABLE(kSerializerRoundTripVariableChance,
                 "generators.SerializerRoundTrip.variable_chance", 0.6, 0, 1,
                 "probability to serialize a visible variable rather than a new "
@@ -253,18 +328,32 @@ REDLINE_TUNABLE(kSerializerRoundTripFlipChance,
                 "probability that a change flips one bit rather than replaces "
                 "the byte");
 REDLINE_TUNABLE(kSerializerRoundTripMaxIndex,
-                "generators.SerializerRoundTrip.max_index", 99, 0, 4095,
-                "largest index of a changed byte");
-REDLINE_TUNABLE(kSerializerRoundTripSmallIndexChance,
-                "generators.SerializerRoundTrip.small_index_chance", 0.5, 0, 1,
-                "probability that the index of a changed byte is at most "
-                "small_index_max, because small values have short encodings");
-REDLINE_TUNABLE(kSerializerRoundTripSmallIndexMax,
-                "generators.SerializerRoundTrip.small_index_max", 15, 0, 4095,
-                "largest small index of a changed byte");
+                "generators.SerializerRoundTrip.max_index", 4095, 0, 65535,
+                "largest random offset reduced modulo the active byte range");
+REDLINE_TUNABLE(kSerializerRoundTripHeaderChance,
+                "generators.SerializerRoundTrip.header_chance", 0.15, 0, 1,
+                "probability to include the header bytes in the byte edit "
+                "range");
 REDLINE_TUNABLE(kSerializerRoundTripMaxExtraChanges,
                 "generators.SerializerRoundTrip.max_extra_changes", 1, 0, 16,
                 "changes of the buffer after the first one (geometric)");
+REDLINE_TUNABLE(kSerializerRoundTripSpliceChance,
+                "generators.SerializerRoundTrip.splice_chance", 0.25, 0, 1,
+                "probability to copy or insert body bytes from a second "
+                "serialized value");
+REDLINE_TUNABLE(kSerializerRoundTripInsertChance,
+                "generators.SerializerRoundTrip.insert_chance", 0.5, 0, 1,
+                "probability to insert spliced bytes rather than overwrite in "
+                "place");
+REDLINE_TUNABLE(kSerializerRoundTripMaxSpliceBytes,
+                "generators.SerializerRoundTrip.max_splice_bytes", 256, 1,
+                65536, "most body bytes taken from a second serialized value");
+REDLINE_TUNABLE(kSerializerRoundTripMaxBufferBytes,
+                "generators.SerializerRoundTrip.max_buffer_bytes", 4096, 4,
+                1048576, "largest byte length after inserting spliced bytes");
+REDLINE_TUNABLE(kSerializerRoundTripTruncateChance,
+                "generators.SerializerRoundTrip.truncate_chance", 0.15, 0, 1,
+                "probability to truncate the buffer before deserialization");
 
 // A new value for the serializer: a literal, or an object of a builtin type
 // that the serializer knows.
@@ -289,53 +378,179 @@ Expression* SerializableValue(GenContext& ctx, CodeGen& cg) {
   }
 }
 
-// Fuzzilli's ValueSerializerFuzzer (V8CommonProfile.swift:606-640).
-// d8.serializer.serialize() writes a value to an ArrayBuffer. The program
-// flips a bit or replaces a byte through a Uint8Array view, and then
-// deserializes the buffer. Both calls can throw, so they are guarded.
+// Based on Fuzzilli's `ValueSerializerFuzzer`
+// (`V8CommonProfile.swift:606-640`). `d8.serializer.serialize()` writes a
+// value to an `ArrayBuffer`. Modulo bounds, header skipping, splicing, and
+// truncation extend Fuzzilli's single fixed-offset edit.
 GEN(SerializerRoundTrip) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
   auto serializer = [&]() {
     return mk::Member(t, mk::Id(t, "d8"), "serializer");
   };
-  Expression* value = nullptr;
-  if (r.Chance(kSerializerRoundTripVariableChance())) {
-    value = cg.Variable();
-  }
-  if (value == nullptr) {
-    value = SerializableValue(ctx, cg);
-  }
+  auto pick_value = [&]() -> Expression* {
+    if (r.Chance(kSerializerRoundTripVariableChance())) {
+      if (Expression* visible = cg.Variable()) {
+        return visible;
+      }
+    }
+    return SerializableValue(ctx, cg);
+  };
+  auto length_of = [&](std::string_view name) {
+    return mk::Member(t, mk::Id(t, name), "length");
+  };
+  auto bounded_index = [&](std::string_view name, int start,
+                           int tail_minus) -> Expression* {
+    Expression* span =
+        tail_minus == 0
+            ? static_cast<Expression*>(length_of(name))
+            : mk::Binary(t, BinaryOp::kSub, length_of(name),
+                         mk::Num(t, static_cast<double>(tail_minus)));
+    Expression* offset = mk::Num(
+        t,
+        static_cast<double>(r.Range(0, kSerializerRoundTripMaxIndex.AsInt())));
+    Expression* mod = mk::Binary(t, BinaryOp::kMod, offset, span);
+    if (start == 0) {
+      return mod;
+    }
+    return mk::Binary(t, BinaryOp::kAdd, mk::Num(t, static_cast<double>(start)),
+                      mod);
+  };
+
+  // Pick both values first so the second value does not pick the new buffer.
+  Expression* value = pick_value();
+  const bool splice = r.Chance(kSerializerRoundTripSpliceChance());
+  Expression* donor_value = splice ? pick_value() : nullptr;
+
   PushAll(out, cg.DeclareGuarded(
                    mk::CallMethod(t, serializer(), "serialize", {value}),
                    JsType::kArrayBuffer, "buf"));
-  std::string_view buffer = LastDeclared(ctx);
-  // A missing buffer (serialize threw) gives an empty view.
-  Push(out, cg.Declare(mk::New(t, mk::Id(t, "Uint8Array"), {mk::Id(t, buffer)}),
-                       JsType::kTypedArray, "u8"));
-  std::string_view view = LastDeclared(ctx);
+  const std::string_view buffer = LastDeclared(ctx);
+  // A missing buffer gives an empty view. Use `let` so splice insert can swap
+  // in a new view.
+  const std::string_view view = ctx.builder.FreshName("u8");
+  Push(out, mk::Let(t, view,
+                    mk::New(t, mk::Id(t, "Uint8Array"), {mk::Id(t, buffer)})));
+  ctx.Declare(view, JsType::kTypedArray);
 
-  // V8CommonProfile.swift:621-633.
-  const int changes =
-      1 + r.SmallCount(kSerializerRoundTripMaxExtraChanges.AsInt());
-  for (int i = 0; i < changes; i++) {
-    const int max_index = r.Chance(kSerializerRoundTripSmallIndexChance())
-                              ? kSerializerRoundTripSmallIndexMax.AsInt()
-                              : kSerializerRoundTripMaxIndex.AsInt();
-    Expression* element =
-        mk::Index(t, mk::Id(t, view),
-                  mk::Num(t, static_cast<double>(r.Range(0, max_index))));
-    if (r.Chance(kSerializerRoundTripFlipChance())) {
-      Push(out,
-           cg.Stmt(mk::Assign(t, element,
-                              mk::Num(t, static_cast<double>(1 << r.Index(8))),
-                              AssignOp::kBitXorAssign)));
+  if (splice) {
+    PushAll(out, cg.DeclareGuarded(mk::CallMethod(t, serializer(), "serialize",
+                                                  {donor_value}),
+                                   JsType::kArrayBuffer, "buf"));
+    const std::string_view donor_buffer = LastDeclared(ctx);
+    const std::string_view donor_view = ctx.builder.FreshName("u8");
+    Push(out, mk::Const(t, donor_view,
+                        mk::New(t, mk::Id(t, "Uint8Array"),
+                                {mk::Id(t, donor_buffer)})));
+    ctx.Declare(donor_view, JsType::kTypedArray, true);
+
+    const std::string_view src = ctx.builder.FreshName("src");
+    const std::string_view pos = ctx.builder.FreshName("pos");
+    const int splice_end =
+        kSerializerHeaderBytes + kSerializerRoundTripMaxSpliceBytes.AsInt();
+    Statements splice_body;
+    Push(&splice_body,
+         mk::Const(
+             t, src,
+             mk::CallMethod(t, mk::Id(t, donor_view), "subarray",
+                            {mk::Num(t, kSerializerHeaderBytes),
+                             mk::Num(t, static_cast<double>(splice_end))})));
+    if (r.Chance(kSerializerRoundTripInsertChance())) {
+      const std::string_view merged = ctx.builder.FreshName("out");
+      Expression* total_len =
+          mk::Binary(t, BinaryOp::kAdd, length_of(view), length_of(src));
+      Statements insert_body;
+      Push(&insert_body, mk::Const(t, pos,
+                                   bounded_index(view, kSerializerHeaderBytes,
+                                                 kSerializerHeaderBytes - 1)));
+      Push(&insert_body,
+           mk::Const(t, merged,
+                     mk::New(t, mk::Id(t, "Uint8Array"),
+                             {mk::Binary(t, BinaryOp::kAdd, length_of(view),
+                                         length_of(src))})));
+      Push(&insert_body, cg.Stmt(mk::CallMethod(
+                             t, mk::Id(t, merged), "set",
+                             {mk::CallMethod(t, mk::Id(t, view), "subarray",
+                                             {mk::Num(t, 0), mk::Id(t, pos)}),
+                              mk::Num(t, 0)})));
+      Push(&insert_body,
+           cg.Stmt(mk::CallMethod(t, mk::Id(t, merged), "set",
+                                  {mk::Id(t, src), mk::Id(t, pos)})));
+      Push(&insert_body,
+           cg.Stmt(mk::CallMethod(t, mk::Id(t, merged), "set",
+                                  {mk::CallMethod(t, mk::Id(t, view),
+                                                  "subarray", {mk::Id(t, pos)}),
+                                   mk::Binary(t, BinaryOp::kAdd, mk::Id(t, pos),
+                                              length_of(src))})));
+      Push(&insert_body,
+           cg.Stmt(mk::Assign(t, mk::Id(t, buffer),
+                              mk::Member(t, mk::Id(t, merged), "buffer"))));
+      Push(&insert_body,
+           cg.Stmt(mk::Assign(t, mk::Id(t, view), mk::Id(t, merged))));
+      Expression* fits = mk::Binary(
+          t, BinaryOp::kLessThanEq, total_len,
+          mk::Num(t, static_cast<double>(
+                         kSerializerRoundTripMaxBufferBytes.AsInt())));
+      Push(&splice_body, mk::If(t, fits, mk::Block(t, std::move(insert_body))));
     } else {
-      Push(out,
-           cg.Stmt(mk::Assign(t, element,
-                              mk::Num(t, static_cast<double>(r.Index(256))))));
+      Push(&splice_body, mk::Const(t, pos,
+                                   bounded_index(view, kSerializerHeaderBytes,
+                                                 kSerializerHeaderBytes)));
+      // `TypedArray.prototype.subarray` clamps the end to `src.length`.
+      Expression* avail =
+          mk::Binary(t, BinaryOp::kSub, length_of(view), mk::Id(t, pos));
+      Push(&splice_body,
+           cg.Stmt(mk::CallMethod(t, mk::Id(t, view), "set",
+                                  {mk::CallMethod(t, mk::Id(t, src), "subarray",
+                                                  {mk::Num(t, 0), avail}),
+                                   mk::Id(t, pos)})));
     }
+    Expression* both_have_body =
+        mk::Logical(t, LogicalOp::kAnd,
+                    mk::Binary(t, BinaryOp::kGreaterThan, length_of(view),
+                               mk::Num(t, kSerializerHeaderBytes)),
+                    mk::Binary(t, BinaryOp::kGreaterThan, length_of(donor_view),
+                               mk::Num(t, kSerializerHeaderBytes)));
+    Push(out, mk::If(t, both_have_body, mk::Block(t, std::move(splice_body))));
+  } else {
+    const int start = r.Chance(kSerializerRoundTripHeaderChance())
+                          ? 0
+                          : kSerializerHeaderBytes;
+    const int changes =
+        1 + r.SmallCount(kSerializerRoundTripMaxExtraChanges.AsInt());
+    Statements edits;
+    for (int i = 0; i < changes; i++) {
+      Expression* element =
+          mk::Index(t, mk::Id(t, view), bounded_index(view, start, start));
+      if (r.Chance(kSerializerRoundTripFlipChance())) {
+        Push(&edits,
+             cg.Stmt(mk::Assign(
+                 t, element, mk::Num(t, static_cast<double>(1 << r.Index(8))),
+                 AssignOp::kBitXorAssign)));
+      } else {
+        Push(&edits,
+             cg.Stmt(mk::Assign(
+                 t, element, mk::Num(t, static_cast<double>(r.Index(256))))));
+      }
+    }
+    Expression* has_room =
+        mk::Binary(t, BinaryOp::kGreaterThan, length_of(view),
+                   mk::Num(t, static_cast<double>(start)));
+    Push(out, mk::If(t, has_room, mk::Block(t, std::move(edits))));
   }
+
+  if (r.Chance(kSerializerRoundTripTruncateChance())) {
+    Expression* non_empty =
+        mk::Binary(t, BinaryOp::kGreaterThan, length_of(view), mk::Num(t, 0));
+    Expression* sliced =
+        mk::CallMethod(t, mk::Member(t, mk::Id(t, view), "buffer"), "slice",
+                       {mk::Num(t, 0), bounded_index(view, 0, 0)});
+    Push(out,
+         mk::If(t, non_empty,
+                mk::Block(
+                    t, {cg.Stmt(mk::Assign(t, mk::Id(t, buffer), sliced))})));
+  }
+
   PushAll(out, cg.DeclareGuarded(mk::CallMethod(t, serializer(), "deserialize",
                                                 {mk::Id(t, buffer)}),
                                  JsType::kUnknown, "v"));
@@ -383,8 +598,6 @@ constexpr FastApiMethod kFastApiMethods[] = {
     {"add_32bit_int", "iu", nullptr},
     {"add_all", "iulwfd", nullptr},
     {"add_all_no_options", "iulwfd", nullptr},
-    {"add_all_annotate_enforce_range", "iulw", nullptr},
-    {"add_all_5args_enforce_range", "iiiii", nullptr},
     {"overloaded_add_all_32bit_int", "iiiii", nullptr},
     {"overloaded_add_all_32bit_int", "iiiiii", nullptr},
     {"overloaded_add_all_8args", "iiiiiiii", nullptr},
@@ -400,16 +613,10 @@ constexpr FastApiMethod kFastApiMethods[] = {
     {"add_all_uint32_typed_array", "T", "Uint32Array"},
     {"add_all_float32_typed_array", "T", "Float32Array"},
     {"add_all_float64_typed_array", "T", "Float64Array"},
-    {"enforce_range_compare_i32", "bdd", nullptr},
-    {"enforce_range_compare_u32", "bdd", nullptr},
-    {"enforce_range_compare_i64", "bdd", nullptr},
-    {"enforce_range_compare_u64", "bdd", nullptr},
     {"clamp_compare_i32", "bdd", nullptr},
     {"clamp_compare_u32", "bdd", nullptr},
     {"clamp_compare_i64", "bdd", nullptr},
     {"clamp_compare_u64", "bdd", nullptr},
-    {"check_restricted_float32", "f", nullptr},
-    {"check_restricted_float64", "d", nullptr},
     {"is_fast_c_api_object", "x", nullptr},
     {"call_to_number", "x", nullptr},
     {"sum_int64_as_number", "ll", nullptr},
@@ -717,14 +924,34 @@ REDLINE_TUNABLE(kProtoAssignSeqSuperClassChance,
                 "generators.ProtoAssignSeq.super_class_chance", 0.5, 0, 1,
                 "probability that a class extends a visible class or a builtin "
                 "constructor");
+REDLINE_TUNABLE(kProtoAssignSeqLiteralChance,
+                "generators.ProtoAssignSeq.literal_chance", 0.7, 0, 1,
+                "probability that a non-function prototype store uses a "
+                "literal");
+REDLINE_TUNABLE(kProtoAssignSeqFunctionValueChance,
+                "generators.ProtoAssignSeq.function_value_chance", 0.35, 0, 1,
+                "probability that a prototype store assigns a function");
+REDLINE_TUNABLE(kProtoAssignSeqEagerFunctionChance,
+                "generators.ProtoAssignSeq.eager_function_chance", 0.5, 0, 1,
+                "probability that a generated function expression keeps "
+                "parentheses");
+REDLINE_TUNABLE(kProtoAssignSeqUniqueNamesChance,
+                "generators.ProtoAssignSeq.unique_names_chance", 0.8, 0, 1,
+                "probability that prototype stores pick distinct names first");
+REDLINE_TUNABLE(kProtoAssignSeqReturnTargetChance,
+                "generators.ProtoAssignSeq.return_target_chance", 0.4, 0, 1,
+                "probability that the outer function returns the instance or "
+                "target");
 
-// Fuzzilli's ProtoAssignSeqOptFuzzer (V8CommonProfile.swift:1220-1266). In a
-// containing function, the program makes a plain function, an arrow, a
-// generator, an async function, a constructor or a class. It reads the
-// prototype, stores 2-10 primitives to `prototype.<name>` in a row and calls
-// `new` in a try block. Arrows, generators and async functions are not
-// constructors. The proto_seq mode of ShapeChange (generators.cc) is a
-// simpler version.
+// Based on Fuzzilli's `ProtoAssignSeqOptFuzzer`
+// (`V8CommonProfile.swift:1220-1266`). Inside an outer function, it makes a
+// plain function, arrow, generator, async function, constructor, or class. It
+// writes `prototype.<name>` in a row and calls `new` in a `try` block. Arrows,
+// generators, and async functions are not constructors. Unlike the Fuzzilli
+// template, it can store literals or parenthesized functions and select
+// distinct names first. It can also return the instance or target and wrap the
+// outer function in a parenthesized `const` expression. The `proto_seq` mode
+// of `ShapeChange` (`generators.cc`) is a simpler version.
 GEN(ProtoAssignSeq) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
@@ -814,17 +1041,42 @@ GEN(ProtoAssignSeq) {
         t, mk::Member(t, mk::Id(t, fn), "prototype"), mk::Object(t, {}))));
   }
   PushAll(&outer, o_cg.Body(o_ctx, r.SmallCount(max_statements)));
+  const int clamped_pool =
+      std::clamp(pool, 1, static_cast<int>(std::size(kPoolNames)));
+  std::vector<std::string_view> unique_names;
+  if (r.Chance(kProtoAssignSeqUniqueNamesChance())) {
+    unique_names.assign(kPoolNames, kPoolNames + clamped_pool);
+    for (int i = clamped_pool - 1; i > 0; i--) {
+      std::swap(unique_names[static_cast<size_t>(i)],
+                unique_names[r.Index(static_cast<size_t>(i + 1))]);
+    }
+  }
   const int min_stores = kProtoAssignSeqMinStores.AsInt();
   const int stores = static_cast<int>(r.Range(
       min_stores, std::max(min_stores, kProtoAssignSeqMaxStores.AsInt())));
   for (int i = 0; i < stores; i++) {
-    JsType type = r.Pick({JsType::kNumber, JsType::kString, JsType::kBoolean,
-                          JsType::kBigInt, JsType::kNullish});
-    outer.push_back(o_cg.Stmt(
-        mk::Assign(t,
-                   mk::Member(t, mk::Member(t, mk::Id(t, fn), "prototype"),
-                              PoolName(r, pool)),
-                   o_cg.Value(type, 1))));
+    std::string_view prop_name = i < static_cast<int>(unique_names.size())
+                                     ? unique_names[static_cast<size_t>(i)]
+                                     : PoolName(r, pool);
+    Expression* value = nullptr;
+    if (r.Chance(kProtoAssignSeqFunctionValueChance())) {
+      value = o_cg.FunctionValue(o_ctx.depth + 1);
+      if (auto* fn_expr = value->As<FunctionExpression>()) {
+        fn_expr->parenthesized = r.Chance(kProtoAssignSeqEagerFunctionChance());
+      }
+    } else {
+      JsType type = r.Pick({JsType::kNumber, JsType::kString, JsType::kBoolean,
+                            JsType::kBigInt, JsType::kNullish});
+      if (r.Chance(kProtoAssignSeqLiteralChance())) {
+        // Use `null` because `undefined` is an identifier, not a literal.
+        value = type == JsType::kNullish ? mk::Null(t) : o_cg.Literal(type);
+      } else {
+        value = o_cg.Value(type, 1);
+      }
+    }
+    outer.push_back(o_cg.Stmt(mk::Assign(
+        t, mk::Member(t, mk::Member(t, mk::Id(t, fn), "prototype"), prop_name),
+        value)));
   }
 
   // V8CommonProfile.swift:1254-1261.
@@ -832,14 +1084,26 @@ GEN(ProtoAssignSeq) {
   PushAll(&outer,
           o_cg.DeclareGuarded(mk::New(t, mk::Id(t, fn), o_cg.Arguments(0, 2)),
                               JsType::kObject, "o"));
+  std::string_view instance = LastDeclared(o_ctx);
   PushAll(&outer, o_cg.Body(o_ctx, r.SmallCount(max_statements)));
-  outer.push_back(mk::Return(t, o_cg.Value(JsType::kUnknown, 1)));
-  FunctionDeclaration* decl =
-      mk::FunctionDecl(t, outer_name, {}, std::move(outer));
+  Expression* ret = r.Chance(kProtoAssignSeqReturnTargetChance())
+                        ? mk::Id(t, r.Coin() ? instance : fn)
+                        : o_cg.Value(JsType::kUnknown, 1);
+  outer.push_back(mk::Return(t, ret));
   const size_t outer_arity = outer_params.size();
-  decl->params = std::move(outer_params);
-  Push(out, decl);
-  ctx.Declare(outer_name, JsType::kFunction);
+  if (r.Chance(kProtoAssignSeqEagerFunctionChance())) {
+    FunctionExpression* fn_expr = mk::Function(t, "", {}, std::move(outer));
+    fn_expr->params = std::move(outer_params);
+    fn_expr->parenthesized = true;
+    Push(out, mk::Const(t, outer_name, fn_expr));
+    ctx.Declare(outer_name, JsType::kFunction, true);
+  } else {
+    FunctionDeclaration* decl =
+        mk::FunctionDecl(t, outer_name, {}, std::move(outer));
+    decl->params = std::move(outer_params);
+    Push(out, decl);
+    ctx.Declare(outer_name, JsType::kFunction);
+  }
 
   // V8CommonProfile.swift:1263-1264.
   PushAll(out,
@@ -1232,6 +1496,251 @@ GEN(JsonRoundTrip) {
   return true;
 }
 
+// --- CpuProfiler ------------------------------------------------------------
+
+REDLINE_TUNABLE(kCpuProfilerEndChance, "generators.CpuProfiler.end_chance", 0.5,
+                0, 1,
+                "probability of ending the profile with console.profileEnd()");
+REDLINE_TUNABLE(kCpuProfilerMaxSamples, "generators.CpuProfiler.max_samples", 3,
+                1, 16, "most d8.profiler.triggerSample() calls per block");
+REDLINE_TUNABLE(kCpuProfilerCallChance, "generators.CpuProfiler.call_chance",
+                0.7, 0, 1,
+                "probability of calling a visible function or builtin while "
+                "profiling");
+REDLINE_TUNABLE(kCpuProfilerLoopChance, "generators.CpuProfiler.loop_chance",
+                0.5, 0, 1,
+                "probability of running the sampled work in a bounded loop");
+REDLINE_TUNABLE(kCpuProfilerMaxLoopIters,
+                "generators.CpuProfiler.max_loop_iters", 100, 1, 1000,
+                "most iterations in the sampled loop");
+REDLINE_TUNABLE(kCpuProfilerLabelChance, "generators.CpuProfiler.label_chance",
+                0.3, 0, 1,
+                "probability of passing a label to console.profile()");
+
+// Starts the CPU profiler, runs optional guarded work, and collects samples.
+// When `end_chance` passes, installs `setOnProfileEndListener` and sets
+// `ready` in one sequence expression before `console.profileEnd()`.
+// Otherwise, `d8` stops and disposes the profiler at execution end without
+// writing `v8.prof`.
+GEN(CpuProfiler) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  auto is_object = [&](Expression* expr, Expression* copy) {
+    return mk::Logical(
+        t, LogicalOp::kAnd,
+        mk::Binary(t, BinaryOp::kStrictEq, mk::Unary(t, UnaryOp::kTypeof, expr),
+                   mk::Str(t, "object")),
+        mk::Binary(t, BinaryOp::kStrictNotEq, copy, mk::Null(t)));
+  };
+  auto is_function = [&](Expression* expr) {
+    return mk::Binary(t, BinaryOp::kStrictEq,
+                      mk::Unary(t, UnaryOp::kTypeof, expr),
+                      mk::Str(t, "function"));
+  };
+  auto d8_profiler = [&]() {
+    return mk::Member(t, mk::Id(t, "d8"), "profiler");
+  };
+  auto profile_args = [&](bool with_label) -> std::vector<Expression*> {
+    if (with_label) {
+      return {mk::Str(t, "cpu")};
+    }
+    return {};
+  };
+
+  const bool end_profile = r.Chance(kCpuProfilerEndChance());
+  const bool with_label = r.Chance(kCpuProfilerLabelChance());
+  const int samples = 1 + r.SmallCount(kCpuProfilerMaxSamples.AsInt() - 1);
+
+  Expression* guard = mk::Logical(
+      t, LogicalOp::kAnd,
+      mk::Logical(t, LogicalOp::kAnd,
+                  is_object(mk::Id(t, "d8"), mk::Id(t, "d8")),
+                  is_object(d8_profiler(), d8_profiler())),
+      mk::Logical(t, LogicalOp::kAnd,
+                  is_object(mk::Id(t, "console"), mk::Id(t, "console")),
+                  is_function(mk::Member(t, mk::Id(t, "console"), "profile"))));
+  if (end_profile) {
+    guard = mk::Logical(
+        t, LogicalOp::kAnd, guard,
+        is_function(mk::Member(t, d8_profiler(), "setOnProfileEndListener")));
+  }
+
+  Statements work;
+  std::string_view ready_name;
+  if (end_profile) {
+    ready_name = ctx.builder.FreshName("prof_ok");
+    std::string_view param = ctx.builder.FreshName("p");
+    work.push_back(mk::ExprStmt(
+        t, mk::Seq(
+               t, {mk::CallMethod(t, d8_profiler(), "setOnProfileEndListener",
+                                  {mk::ArrowExpr(t, {param},
+                                                 mk::Member(t, mk::Id(t, param),
+                                                            "length"))}),
+                   mk::Assign(t, mk::Id(t, ready_name), mk::Bool(t, true))})));
+  }
+  work.push_back(
+      mk::ExprStmt(t, mk::CallMethod(t, mk::Id(t, "console"), "profile",
+                                     profile_args(with_label))));
+
+  Statements sampled;
+  if (r.Chance(kCpuProfilerCallChance())) {
+    Expression* call = nullptr;
+    if (Identifier* fn = cg.Variable(JsType::kFunction)) {
+      call = cg.CallWithArguments(fn);
+    } else {
+      call = cg.BuiltinCall();
+    }
+    if (call != nullptr) {
+      sampled.push_back(Guarded(ctx, {mk::ExprStmt(t, call)}));
+    }
+  }
+  if (r.Chance(kCpuProfilerLoopChance()) && !sampled.empty()) {
+    const int iters =
+        static_cast<int>(r.Range(1, kCpuProfilerMaxLoopIters.AsInt()));
+    std::string_view idx = ctx.builder.FreshName("pi");
+    work.push_back(mk::CountedLoop(t, idx,
+                                   mk::Num(t, static_cast<double>(iters)),
+                                   mk::Block(t, std::move(sampled))));
+  } else {
+    PushAll(&work, sampled);
+  }
+  for (int i = 0; i < samples; i++) {
+    work.push_back(Guarded(
+        ctx, {mk::ExprStmt(
+                 t, mk::CallMethod(t, d8_profiler(), "triggerSample", {}))}));
+  }
+
+  Statements block;
+  if (end_profile) {
+    block.push_back(mk::Let(t, ready_name, mk::Bool(t, false)));
+    Statements fin = {mk::If(
+        t, mk::Id(t, ready_name),
+        mk::Block(
+            t, {Guarded(ctx, {mk::ExprStmt(
+                                 t, mk::CallMethod(
+                                        t, mk::Id(t, "console"), "profileEnd",
+                                        profile_args(with_label)))})}))};
+    block.push_back(
+        mk::Try(t, std::move(work), ctx.builder.FreshName("e"), {}, &fin));
+  } else {
+    block.push_back(Guarded(ctx, std::move(work)));
+  }
+  Push(out, mk::If(t, guard, mk::Block(t, std::move(block))));
+  return true;
+}
+
+// --- ScopedDebugger ---------------------------------------------------------
+
+REDLINE_TUNABLE(kScopedDebuggerMaxStatements,
+                "generators.ScopedDebugger.max_statements", 3, 1, 16,
+                "most generated statements inside the debugged function");
+REDLINE_TUNABLE(kScopedDebuggerOptimizeChance,
+                "generators.ScopedDebugger.optimize_chance", 0.4, 0, 1,
+                "probability to optimize the function before enabling "
+                "d8.debugger");
+REDLINE_TUNABLE(kScopedDebuggerVerifyPositionsChance,
+                "generators.ScopedDebugger.verify_positions_chance", 0.3, 0, 1,
+                "probability to call d8.test.verifySourcePositions on the "
+                "function");
+REDLINE_TUNABLE(kScopedDebuggerLoopIters,
+                "generators.ScopedDebugger.loop_iters", 3, 1, 16,
+                "iterations of the warmup loop before enabling d8.debugger");
+
+// Enables `d8.debugger`, runs a function with a `debugger` statement, and
+// disables `d8.debugger` in `finally`. `d8` installs a non-interactive dummy
+// delegate and also resets it between REPRL runs.
+GEN(ScopedDebugger) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  auto is_object = [&](Expression* expr, Expression* copy) {
+    return mk::Logical(
+        t, LogicalOp::kAnd,
+        mk::Binary(t, BinaryOp::kStrictEq, mk::Unary(t, UnaryOp::kTypeof, expr),
+                   mk::Str(t, "object")),
+        mk::Binary(t, BinaryOp::kStrictNotEq, copy, mk::Null(t)));
+  };
+  auto is_function = [&](Expression* expr) {
+    return mk::Binary(t, BinaryOp::kStrictEq,
+                      mk::Unary(t, UnaryOp::kTypeof, expr),
+                      mk::Str(t, "function"));
+  };
+  auto d8_debugger = [&]() {
+    return mk::Member(t, mk::Id(t, "d8"), "debugger");
+  };
+  auto d8_test = [&]() { return mk::Member(t, mk::Id(t, "d8"), "test"); };
+
+  Expression* guard = mk::Logical(
+      t, LogicalOp::kAnd,
+      mk::Logical(t, LogicalOp::kAnd,
+                  is_object(mk::Id(t, "d8"), mk::Id(t, "d8")),
+                  is_object(d8_debugger(), d8_debugger())),
+      mk::Logical(t, LogicalOp::kAnd,
+                  is_function(mk::Member(t, d8_debugger(), "enable")),
+                  is_function(mk::Member(t, d8_debugger(), "disable"))));
+
+  std::string_view fn_name = ctx.builder.FreshName("dbg");
+  std::string_view param = ctx.builder.FreshName("x");
+  GenContext f_ctx = ctx.Nested(true, false, false, false);
+  f_ctx.Declare(param, JsType::kUnknown);
+  CodeGen f_cg(f_ctx);
+  Statements f_body =
+      f_cg.Body(f_ctx, BodySize(r, kScopedDebuggerMaxStatements.AsInt()));
+  const size_t pos = r.Index(f_body.size() + 1);
+  f_body.insert(f_body.begin() + static_cast<std::ptrdiff_t>(pos),
+                t->New<fast::DebuggerStatement>());
+  f_body.push_back(mk::Return(t, mk::Id(t, param)));
+
+  Statements block;
+  block.push_back(mk::FunctionDecl(t, fn_name, {param}, std::move(f_body)));
+
+  auto guarded_call = [&]() {
+    return Guarded(
+        ctx, {mk::ExprStmt(t, mk::Call(t, mk::Id(t, fn_name),
+                                       {cg.Value(JsType::kUnknown, 1)}))});
+  };
+  if (ctx.natives && r.Chance(kScopedDebuggerOptimizeChance())) {
+    block.push_back(mk::ExprStmt(
+        t,
+        mk::Native(t, "PrepareFunctionForOptimization", {mk::Id(t, fn_name)})));
+    std::string_view idx = ctx.builder.FreshName("di");
+    block.push_back(mk::CountedLoop(
+        t, idx,
+        mk::Num(t, static_cast<double>(kScopedDebuggerLoopIters.AsInt())),
+        mk::Block(t, {guarded_call()})));
+    block.push_back(
+        mk::ExprStmt(t, mk::Native(t,
+                                   r.Coin() ? "OptimizeFunctionOnNextCall"
+                                            : "OptimizeMaglevOnNextCall",
+                                   {mk::Id(t, fn_name)})));
+    block.push_back(guarded_call());
+  }
+
+  Statements work = {
+      mk::ExprStmt(t, mk::CallMethod(t, d8_debugger(), "enable", {})),
+      guarded_call(),
+  };
+  if (r.Chance(kScopedDebuggerVerifyPositionsChance())) {
+    Expression* test_guard = mk::Logical(
+        t, LogicalOp::kAnd, is_object(d8_test(), d8_test()),
+        is_function(mk::Member(t, d8_test(), "verifySourcePositions")));
+    work.push_back(mk::If(
+        t, test_guard,
+        mk::Block(
+            t, {Guarded(ctx, {mk::ExprStmt(
+                                 t, mk::CallMethod(t, d8_test(),
+                                                   "verifySourcePositions",
+                                                   {mk::Id(t, fn_name)}))})})));
+  }
+  Statements fin = {
+      Guarded(ctx, {mk::ExprStmt(
+                       t, mk::CallMethod(t, d8_debugger(), "disable", {}))}),
+  };
+  block.push_back(
+      mk::Try(t, std::move(work), ctx.builder.FreshName("e"), {}, &fin));
+  Push(out, mk::If(t, guard, mk::Block(t, std::move(block))));
+  return true;
+}
+
 #undef GEN
 
 }  // namespace
@@ -1239,11 +1748,11 @@ GEN(JsonRoundTrip) {
 std::vector<ShapesGenerator> TemplateGenerators() {
   return {
       {"RegExpPaths",
-       "regexp with an edge-case lastIndex and Symbol methods, called on the "
-       "fast path and under %SetForceSlowPath(true)",
+       "regexp with an edge-case lastIndex, coercible arguments, and Symbol "
+       "methods, called on the fast path and under %SetForceSlowPath(true)",
        0.4, kRecursive, GenRegExpPaths},
       {"SerializerRoundTrip",
-       "d8.serializer.serialize(v), change one byte, "
+       "d8.serializer.serialize(v), edit or splice payload bytes, "
        "d8.serializer.deserialize(buf)",
        0.4, kNoRequirement, GenSerializerRoundTrip},
       {"FastApiCall",
@@ -1266,6 +1775,15 @@ std::vector<ShapesGenerator> TemplateGenerators() {
        "JSON.stringify(v), sometimes one character changed, guarded "
        "JSON.parse of the texts",
        0.4, kNoRequirement, GenJsonRoundTrip},
+      {"CpuProfiler",
+       "console.profile(), optional guarded call or loop, "
+       "d8.profiler.triggerSample(), and optional listener-guarded "
+       "console.profileEnd()",
+       0.4, kNoRequirement, GenCpuProfiler},
+      {"ScopedDebugger",
+       "d8.debugger.enable(), function with debugger statement and optional "
+       "optimization, and finally d8.debugger.disable()",
+       1, kRecursive, GenScopedDebugger},
   };
 }
 

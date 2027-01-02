@@ -35,6 +35,7 @@
 #include "experimental/redline/core/program.h"
 #include "experimental/redline/core/random.h"
 #include "experimental/redline/corpus/corpus.h"
+#include "experimental/redline/engine/config.h"
 #include "experimental/redline/engine/prelude.h"
 #include "experimental/redline/exec/runner.h"
 #include "experimental/redline/exec/target_options.h"
@@ -65,6 +66,7 @@ const char kUsage[] =
     "  --d8=PATH            enables run/reduce (or $REDLINE_D8)\n"
     "  --seed=S             first seed used by mutate/generate/random (1)\n"
     "  --no-auto-print      do not print the program after every change\n"
+    "  --no-introspect      do not enumerate the target's globals at startup\n"
     "  --prelude=FILE|none  JS prepended at execution time (default: the\n"
     "                       mjsunit shim)\n"
     "  --v8-flags=\"...\"     flags for the in-process V8 syntax oracle\n"
@@ -236,6 +238,10 @@ void DumpTree(fast::Node* node, int depth, int* count) {
     case fast::NodeKind::kRegExpLiteral:
       detail = Snippet(node, 40);
       break;
+    case fast::NodeKind::kWasmBytesLiteral:
+      detail = StringPrintf("%zu bytes",
+                            node->Cast<fast::WasmBytesLiteral>()->bytes.size());
+      break;
     default:
       if (depth > 0 && (node->IsStatement() || node->IsExpression())) {
         detail = Snippet(node);
@@ -250,11 +256,11 @@ void DumpTree(fast::Node* node, int depth, int* count) {
 
 class Shell {
  public:
-  Shell(const Flags& flags, std::unique_ptr<ScriptRunner> runner,
-        std::string prelude)
+  Shell(const Flags& flags, const Environment& env,
+        std::unique_ptr<ScriptRunner> runner, std::string prelude)
       : mutators_(MutatorSet::CreateDefault()),
         generators_(GeneratorSet::CreateDefault()),
-        env_(Environment::Default()),
+        env_(env),
         runner_(std::move(runner)),
         prelude_(std::move(prelude)),
         seed_(static_cast<uint64_t>(flags.GetInt("seed", 1))),
@@ -725,7 +731,7 @@ class Shell {
     }
     Random rng(seed);
     std::unique_ptr<fast::Tree> tree = current_->CopyTree();
-    Builder builder(tree.get(), &rng);
+    Builder builder(tree.get(), &rng, &env_);
     std::vector<fast::Statement*> out;
     Builder::Slot slot;
     bool generated = false;
@@ -776,7 +782,7 @@ class Shell {
 
   bool Exec(const std::string& source, Execution* execution,
             uint64_t timeout_us = 0) {
-    std::string script = prelude_.empty() ? source : prelude_ + "\n" + source;
+    std::string script = PrependPrelude(prelude_, source);
     std::string error;
     if (timeout_us == 0) {
       timeout_us = runner_->options().timeout_us;
@@ -1034,8 +1040,17 @@ class Shell {
       return;
     }
     std::unique_ptr<fast::Tree> work = current_->CopyTree();
-    MinimizationResult result =
-        minimizer_.MinimizeWith(reducers, work.get(), oracle, &checker_);
+    MinimizerOptions options;
+    if (oracle_name == "crash") {
+      // Keep crash minimization uncapped by adaptive scaling and early
+      // stopping.
+      options.target_time_ms = 0;
+      options.expressions_share = 1.0;
+    } else {
+      options = FuzzConfig().minimizer.ForProgram(first.exec_time_us);
+    }
+    MinimizationResult result = minimizer_.MinimizeWith(
+        reducers, work.get(), oracle, &checker_, options);
     if (result.accepted == 0) {
       printf("%s: nothing could be removed (%d tests, %.1f s)\n", which.c_str(),
              result.tests, static_cast<double>(result.time_us) / 1e6);
@@ -1094,7 +1109,9 @@ int Run(const Flags& flags) {
     REDLINE_ERROR(kLog, "%s", error.c_str());
     return kExitFailure;
   }
+  const bool introspect = flags.GetBool("introspect", true);
   std::unique_ptr<ScriptRunner> runner;
+  std::unique_ptr<Environment> discovered;
   if (flags.Has("d8") || getenv("REDLINE_D8") != nullptr) {
     TargetOptions target;
     if (!TargetOptions::FromFlags(flags, &target, &error)) {
@@ -1108,10 +1125,35 @@ int Run(const Flags& flags) {
     }
     printf("target: %s (%u edges)\n", target.executable.c_str(),
            runner->coverage().num_edges());
+    if (introspect) {
+      Execution execution;
+      const uint64_t timeout_us =
+          static_cast<uint64_t>(FuzzConfig().introspect_timeout_ms * 1000.0);
+      error.clear();
+      if (runner->RunWithoutEvaluation(Environment::IntrospectionScript(),
+                                       timeout_us, &execution, &error) &&
+          execution.succeeded()) {
+        discovered = Environment::WithDiscovered(execution.fuzzout, &error);
+      }
+      if (discovered == nullptr) {
+        const char* reason =
+            error.empty() ? OutcomeName(execution.outcome) : error.c_str();
+        REDLINE_WARN(kLog,
+                     "environment introspection failed (%s), using the "
+                     "built-in model",
+                     reason);
+      } else {
+        printf("environment: %zu globals/namespaces (%zu members)\n",
+               discovered->discovered().size(),
+               discovered->discovered_member_count());
+      }
+    }
   } else {
     printf("no --d8: run/reduce are disabled\n");
   }
-  Shell shell(flags, std::move(runner), std::move(prelude));
+  const Environment& env =
+      discovered != nullptr ? *discovered : Environment::Default();
+  Shell shell(flags, env, std::move(runner), std::move(prelude));
   if (!flags.positional().empty() && !shell.Load(flags.positional()[0])) {
     return kExitFailure;
   }

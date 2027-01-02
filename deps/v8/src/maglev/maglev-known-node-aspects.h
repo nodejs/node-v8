@@ -5,12 +5,15 @@
 #ifndef V8_MAGLEV_MAGLEV_KNOWN_NODE_ASPECTS_H_
 #define V8_MAGLEV_MAGLEV_KNOWN_NODE_ASPECTS_H_
 
+#include <functional>
 #include <iosfwd>
 #include <utility>
 
 #include "src/base/functional/function-ref.h"
+#include "src/base/hashing.h"
 #include "src/base/logging.h"
 #include "src/base/sanitizer/asan.h"
+#include "src/base/vector.h"
 #include "src/common/globals.h"
 #include "src/maglev/maglev-ir.h"
 #include "src/maglev/maglev-kna-map.h"
@@ -32,6 +35,13 @@ enum class V8_NODISCARD EnsureTypeResult {
   kTypeUpdated,
   kContradiction
 };
+// Result of KnownNodeAspects::CheckType. kEmpty means the node's known type is
+// NodeType::kNone (unreachable code) and the caller must abort.
+enum class V8_NODISCARD CheckTypeResult {
+  kTrue,
+  kFalse,
+  kEmpty,
+};
 using UpdateTypeOnContradiction =
     base::StrongAlias<struct UpdateTypeOnContradictionTag, bool>;
 
@@ -42,7 +52,7 @@ V8_EXPORT_PRIVATE bool IsStringRootIndex(RootIndex index);
 
 inline bool IsInternalizedStringConstant(ValueNode* node) {
   if (auto constant = node->TryCast<HeapConstant>()) {
-    return constant->ref().IsInternalizedString();
+    return constant->type() == NodeType::kInternalizedString;
   }
   if (auto root_constant = node->TryCast<RootConstant>()) {
     return IsStringRootIndex(root_constant->index());
@@ -52,8 +62,7 @@ inline bool IsInternalizedStringConstant(ValueNode* node) {
 
 inline bool IsNonInternalizedStringConstant(ValueNode* node) {
   if (auto constant = node->TryCast<HeapConstant>()) {
-    return constant->ref().IsString() &&
-           !constant->ref().IsInternalizedString();
+    return constant->type() == NodeType::kString;
   }
   // We don't need to check RootConstants because they are always internalized
   // strings.
@@ -81,12 +90,12 @@ class NodeInfo {
     AlternativeNodes() { store_.fill(nullptr); }
 
 #define ALTERNATIVES(V)                                       \
-  V(tagged, Tagged, Tagged)                                   \
+  V(tagged, Tagged, AnyTagged)                                \
   V(int32, Int32, Int32)                                      \
   V(truncated_int32_to_number, TruncatedInt32ToNumber, Int32) \
   V(float64, Float64, Float64)                                \
   V(holey_float64, HoleyFloat64, HoleyFloat64)                \
-  V(checked_value, CheckedValue, Tagged)
+  V(checked_value, CheckedValue, AnyTagged)
 
     enum Kind {
 #define KIND(name, Name, repr) k##Name,
@@ -99,6 +108,7 @@ class NodeInfo {
                                            ValueNode* new_alt) {
 #ifdef DEBUG
       if (old_alt == nullptr) return;
+      new_alt = new_alt->UnwrapAliases();
 
       if (kind == Kind::kCheckedValue) {
         // For checked_value, we only allow:
@@ -129,8 +139,10 @@ class NodeInfo {
         // CheckedInternalizedStrings from being emitted).
         if (IsNonInternalizedStringConstant(old_alt)) {
           DCHECK_EQ(new_alt->opcode(), Opcode::kCheckedInternalizedString);
+          DCHECK_EQ(new_alt->input_node(0)->UnwrapAliases(), old_alt);
         } else if (old_alt->opcode() == Opcode::kCheckedInternalizedString) {
-          if (IsConstantNode(old_alt->input_node(0)->opcode())) {
+          if (IsConstantNode(
+                  old_alt->input_node(0)->UnwrapAliases()->opcode())) {
             DCHECK(IsInternalizedStringConstant(new_alt));
           }
         } else {
@@ -146,25 +158,27 @@ class NodeInfo {
 #endif
     }
 
-#define API(name, Name, repr)                                             \
-  ValueNode* name() const {                                               \
-    if (!store_[Kind::k##Name]) return nullptr;                           \
-    return store_[Kind::k##Name]->UnwrapIdentities();                     \
-  }                                                                       \
-  ValueNode* set_##name(ValueNode* val) {                                 \
-    DCHECK_EQ(val->value_representation(), ValueRepresentation::k##repr); \
-    DCheckAlternativeOverwrite(Kind::k##Name, name(), val);               \
-    return store_[Kind::k##Name] = val;                                   \
-  }                                                                       \
-  template <typename Function>                                            \
-  ValueNode* get_or_set_##name(Function create) {                         \
-    ValueNode* existing_alt = name();                                     \
-    if (existing_alt != nullptr) return existing_alt;                     \
-    ValueNode* new_alt = create();                                        \
-    if (new_alt) {                                                        \
-      return set_##name(new_alt);                                         \
-    }                                                                     \
-    return nullptr;                                                       \
+#define API(name, Name, repr)                                    \
+  ValueNode* name() const {                                      \
+    if (!store_[Kind::k##Name]) return nullptr;                  \
+    return store_[Kind::k##Name]->UnwrapAliases();               \
+  }                                                              \
+  ValueNode* set_##name(ValueNode* val) {                        \
+    DCHECK_NOT_NULL(val);                                        \
+    DCHECK(ValueRepresentationIs(val->value_representation(),    \
+                                 ValueRepresentation::k##repr)); \
+    DCheckAlternativeOverwrite(Kind::k##Name, name(), val);      \
+    return store_[Kind::k##Name] = val;                          \
+  }                                                              \
+  template <typename Function>                                   \
+  ValueNode* get_or_set_##name(Function create) {                \
+    ValueNode* existing_alt = name();                            \
+    if (existing_alt != nullptr) return existing_alt;            \
+    ValueNode* new_alt = create();                               \
+    if (new_alt) {                                               \
+      return set_##name(new_alt);                                \
+    }                                                            \
+    return nullptr;                                              \
   }
     ALTERNATIVES(API)
 #undef API
@@ -185,6 +199,7 @@ class NodeInfo {
           return holey_float64();
         case UseRepresentation::kUint32:
         case UseRepresentation::kNonTruncated:
+        case UseRepresentation::kAnyUntagged:
           UNREACHABLE();
       }
       UNREACHABLE();
@@ -196,17 +211,14 @@ class NodeInfo {
 
     void MergeWith(const AlternativeNodes& other) {
       for (size_t i = 0; i < Kind::kNumberOfAlternatives; ++i) {
-        if (store_[i] && store_[i] != other.store_[i]) {
+        if (store_[i] == other.store_[i]) continue;
+        if (store_[i] && other.store_[i]) {
+          ValueNode* lhs = store_[i]->UnwrapAliases();
+          ValueNode* rhs = other.store_[i]->UnwrapAliases();
+          store_[i] = (lhs == rhs) ? lhs : nullptr;
+        } else {
           store_[i] = nullptr;
         }
-      }
-    }
-
-    // Fills in alternatives we don't have from `other`. Only valid when both
-    // alternative sets describe the same underlying value.
-    void FillMissingFrom(const AlternativeNodes& other) {
-      for (size_t i = 0; i < Kind::kNumberOfAlternatives; ++i) {
-        if (store_[i] == nullptr) store_[i] = other.store_[i];
       }
     }
 
@@ -231,11 +243,7 @@ class NodeInfo {
   }
 
   bool is_smi() const { return NodeTypeIsSmi(type_); }
-  bool is_any_heap_object() const { return NodeTypeIsAnyHeapObject(type_); }
   bool is_string() const { return NodeTypeIsString(type_); }
-  bool is_internalized_string() const {
-    return NodeTypeIsInternalizedString(type_);
-  }
   bool is_symbol() const { return NodeTypeIsSymbol(type_); }
 
   // Mutate this node info by merging in another node info, with the result
@@ -271,15 +279,6 @@ class NodeInfo {
     }
   }
 
-  // Combines info from `other`, which (after key-normalization) describes the
-  // same underlying value as `this`. Every fact in either entry is valid, so we
-  // keep the most precise type and the union of conversion alternatives.
-  // TODO(victorgomes): also union possible_maps_ on collision (needs a zone).
-  void CombineSameValueFrom(const NodeInfo& other) {
-    IntersectType(other.type_);
-    alternative_.FillMissingFrom(other.alternative_);
-  }
-
   void OnSideEffect() {
     if (any_map_is_unstable_) maps_are_stale_ = true;
   }
@@ -305,9 +304,9 @@ class NodeInfo {
     return possible_maps_;
   }
 
-  static void TraceSetPossibleMaps(const KnownNodeAspects& known_node_aspects,
-                                   const NodeInfo* node_info,
-                                   const PossibleMaps& possible_maps);
+  V8_EXPORT_PRIVATE static void TraceSetPossibleMaps(
+      const KnownNodeAspects& known_node_aspects, const NodeInfo* node_info,
+      const PossibleMaps& possible_maps);
 
   V8_NODISCARD bool SetPossibleMaps(
       const PossibleMaps& possible_maps, bool any_map_is_unstable,
@@ -401,12 +400,16 @@ class KnownNodeAspects {
 
   inline Ptr Clone() const;
 
-  // Unwraps identities and single-input phis in the node-valued keys of the
-  // aspect maps (node_infos_ keys, loaded-property object keys and context-slot
-  // context keys), rebuilding them and combining node_infos entries whose keys
-  // collide afterwards. Used at loop headers to normalize the cached backedge
-  // KNA before merging it into the forward KNA.
-  void UnwrapIdentitiesAndPhisInKeys();
+  // Snapshot of the loop-end aspects saved on a loop header for the
+  // loop-header merge. Only keeps what MergeForLoop reads. node_infos_
+  // and available_expressions_ are dropped.
+  Ptr CloneForLoopBackedge() const;
+
+  // Unwraps aliases in the node-valued keys of the surviving backedge caches
+  // (loaded-property object keys, keyed-property elements/index keys, and
+  // context-slot context keys). Used at loop headers to normalize the cached
+  // backedge KNA before merging it into the forward KNA.
+  V8_EXPORT_PRIVATE void UnwrapAliasesInKeys();
 
   // Rewrites references to replaced loop-header phis (keys and cached values)
   // in a peeled loop's saved backedge KNA before the old phis are overwritten
@@ -422,8 +425,8 @@ class KnownNodeAspects {
   // invalidated in the loop body, and similarly stable maps will have
   // dependencies installed. Unstable maps however might be invalidated by
   // calls, and we don't know about these until it's too late.
-  Ptr CloneForLoopHeader(bool optimistic_initial_state,
-                         LoopEffects* loop_effects) const;
+  V8_EXPORT_PRIVATE Ptr CloneForLoopHeader(bool optimistic_initial_state,
+                                           LoopEffects* loop_effects) const;
 
   void ClearUnstableNodeAspectsForStoreMap(StoreMap* node,
                                            bool is_tracing_enabled);
@@ -432,7 +435,7 @@ class KnownNodeAspects {
   void ClearUnstableNodeAspectsForElementsTransition(
       const ZoneVector<compiler::MapRef>& transition_sources,
       bool is_tracing_enabled);
-  void ClearUnstableNodeAspects(bool is_tracing_enabled);
+  V8_EXPORT_PRIVATE void ClearUnstableNodeAspects(bool is_tracing_enabled);
 
   // Returns the node info for `object` if its possible maps are known and not
   // stale, otherwise nullptr. Cached [Elements] facts survive an elements-kind
@@ -464,19 +467,6 @@ class KnownNodeAspects {
   }
 
   void ClearAvailableExpressions() { available_expressions_.clear(); }
-
-  void ClearAll() {
-    loaded_constant_properties_.clear();
-    loaded_properties_.clear();
-    loaded_tagged_keyed_properties_.clear();
-    loaded_context_constants_.clear();
-    loaded_context_slots_.clear();
-    available_expressions_.clear();
-    side_effects_require_invalidation_ = false;
-    may_have_aliasing_contexts_ = ContextSlotLoadsAlias::kNever;
-    node_infos_.clear();
-    virtual_objects_ = {};
-  }
 
   // Returned `NodeInfo*` pointers (from `TryGetInfoFor`,
   // `TryGetMutableInfoFor`, and `GetOrCreateInfoFor`) point directly into
@@ -534,21 +524,29 @@ class KnownNodeAspects {
     return {};
   }
 
-  V8_NODISCARD bool CheckType(compiler::JSHeapBroker* broker, ValueNode* node,
-                              NodeType type,
-                              NodeType* current_type = nullptr) const {
-    if (!current_type && node->StaticTypeIs(broker, type)) return true;
+  CheckTypeResult CheckType(compiler::JSHeapBroker* broker, ValueNode* node,
+                            NodeType type,
+                            NodeType* current_type = nullptr) const {
     NodeType known_type = GetTypeUnchecked(broker, node);
     if (current_type) *current_type = known_type;
-    return NodeTypeIs(known_type, type);
+    if (IsEmptyNodeType(known_type)) return CheckTypeResult::kEmpty;
+    return NodeTypeIs(known_type, type, NodeTypeIsVariant::kDefault)
+               ? CheckTypeResult::kTrue
+               : CheckTypeResult::kFalse;
   }
 
+  // Returns the first matching type in {types}, NodeType::kUnknown if none
+  // match, or NodeType::kNone if the node's known type is empty (caller must
+  // abort).
   V8_NODISCARD NodeType
   CheckTypes(compiler::JSHeapBroker* broker, ValueNode* node,
              std::initializer_list<NodeType> types) const {
     NodeType known_type = GetTypeUnchecked(broker, node);
+    if (IsEmptyNodeType(known_type)) return NodeType::kNone;
     for (NodeType type : types) {
-      if (NodeTypeIs(known_type, type)) return type;
+      if (NodeTypeIs(known_type, type, NodeTypeIsVariant::kDefault)) {
+        return type;
+      }
     }
     return NodeType::kUnknown;
   }
@@ -586,7 +584,7 @@ class KnownNodeAspects {
                             UpdateTypeOnContradiction{false});
   }
 
-  void Merge(const KnownNodeAspects& other, Zone* zone);
+  V8_EXPORT_PRIVATE void Merge(const KnownNodeAspects& other, Zone* zone);
   V8_EXPORT_PRIVATE void MergeForLoop(const KnownNodeAspects& backedge,
                                       Zone* zone,
                                       const LoopEffects* loop_effects,
@@ -602,9 +600,6 @@ class KnownNodeAspects {
     side_effects_require_invalidation_ = true;
   }
 
-  VirtualObjectList& virtual_objects() { return virtual_objects_; }
-  const VirtualObjectList& virtual_objects() const { return virtual_objects_; }
-
   // Cached property loads.
 
   // Maps key->object->value, so that stores to a key can invalidate all loads
@@ -612,7 +607,48 @@ class KnownNodeAspects {
   using PropertyObjectMap = KnaMap<ValueNode*, ValueNode*>;
   using LoadedPropertyMap = KnaMap<PropertyKey, PropertyObjectMap>;
 
-  using LoadedContextSlotsKey = std::tuple<ValueNode*, int>;
+  // Keys a context slot by its root context and PREVIOUS_INDEX depth rather
+  // than an intermediate LoadContextSlotNoCells node, so duplicate parent loads
+  // map to the same entry even if loaded_context_constants_ drops a link.
+  struct LoadedContextSlotsKey {
+    ValueNode* root;
+    int depth;
+    int offset;
+
+    bool operator==(const LoadedContextSlotsKey& other) const = default;
+    bool operator<(const LoadedContextSlotsKey& other) const {
+      if (root != other.root) return std::less<ValueNode*>{}(root, other.root);
+      if (depth != other.depth) return depth < other.depth;
+      return offset < other.offset;
+    }
+
+    friend size_t hash_value(const LoadedContextSlotsKey& key) {
+      return base::hash_combine(key.root, key.depth, key.offset);
+    }
+  };
+  static std::pair<ValueNode*, int> CanonicalizeContext(ValueNode* context,
+                                                        int initial_depth = 0) {
+    DCHECK_NOT_NULL(context);
+    int depth = initial_depth;
+    context = context->UnwrapAliases();
+    while (auto* load_prev = context->TryCast<LoadContextSlotNoCells>()) {
+      DCHECK_EQ(load_prev->offset(),
+                Context::OffsetOfElementAt(Context::PREVIOUS_INDEX));
+      ++depth;
+      context = load_prev->input(0).node()->UnwrapAliases();
+    }
+    return {context, depth};
+  }
+  static LoadedContextSlotsKey CanonicalizeContextSlotKey(ValueNode* context,
+                                                          int offset) {
+    auto [root, depth] = CanonicalizeContext(context);
+    return {root, depth, offset};
+  }
+  static LoadedContextSlotsKey CanonicalizeContextSlotKey(
+      LoadedContextSlotsKey key) {
+    auto [root, depth] = CanonicalizeContext(key.root, key.depth);
+    return {root, depth, key.offset};
+  }
   using LoadedContextSlots = KnaMap<LoadedContextSlotsKey, ValueNode*>;
 
   ValueNode* TryFindLoadedProperty(ValueNode* lookup_start_object,
@@ -635,18 +671,11 @@ class KnownNodeAspects {
     }
   }
 
-  // Note: the returned `PropertyObjectMap&` reference is invalidated by
-  // subsequent insertions, erasures, merges, or `Clone()` on the outer
-  // `LoadedPropertyMap`.
-  PropertyObjectMap& GetLoadedPropertiesForKey(PropertyConstness constness,
-                                               PropertyKey key) {
-    LoadedPropertyMap& properties = constness == PropertyConstness::kConst
-                                        ? loaded_constant_properties_
-                                        : loaded_properties_;
-    // Try to get loaded_properties[key] if it already exists, otherwise
-    // construct loaded_properties[key] = PropertyObjectMap{pool}.
-    return properties.try_emplace(key, &pool_->property_object_pool)
-        .first->second;
+  void RecordLoadedProperty(PropertyConstness constness, PropertyKey key,
+                            ValueNode* object, ValueNode* value) {
+    object = object->UnwrapAliases();
+    value = value->UnwrapAliases();
+    GetLoadedPropertiesForKey(constness, key)[object] = value;
   }
 
   bool ClearLoadedPropertiesForKey(PropertyKey key) {
@@ -665,14 +694,14 @@ class KnownNodeAspects {
   LoadFixedArrayElement* TryFindTaggedKeyedProperty(ValueNode* elements,
                                                     ValueNode* index) const {
     auto it = loaded_tagged_keyed_properties_.find(
-        {elements->UnwrapIdentities(), index->UnwrapIdentities()});
+        {elements->UnwrapAliases(), index->UnwrapAliases()});
     if (it == loaded_tagged_keyed_properties_.end()) return nullptr;
-    return it->second->UnwrapIdentities()->TryCast<LoadFixedArrayElement>();
+    return it->second->UnwrapAliases()->TryCast<LoadFixedArrayElement>();
   }
   void RecordTaggedKeyedProperty(ValueNode* elements, ValueNode* index,
                                  LoadFixedArrayElement* load) {
-    std::pair<ValueNode*, ValueNode*> key{elements->UnwrapIdentities(),
-                                          index->UnwrapIdentities()};
+    std::pair<ValueNode*, ValueNode*> key{elements->UnwrapAliases(),
+                                          index->UnwrapAliases()};
     auto it = loaded_tagged_keyed_properties_.find(key);
     if (it != loaded_tagged_keyed_properties_.end()) {
       it->second = load;
@@ -693,44 +722,13 @@ class KnownNodeAspects {
   NodeT* FindExpression(uint32_t hash,
                         std::array<ValueNode*, NodeT::kInputCount>& inputs,
                         Args&&... args) {
-    auto it = std::as_const(available_expressions_).find(hash);
-    if (it == available_expressions_.end()) return nullptr;
-
     static constexpr Opcode op = Node::opcode_of<NodeT>;
-    auto candidate = it->second.node;
-
-    if (candidate->Is<Identity>()) {
-      // This expression was removed from the graph. Do not reuse it.
-      available_expressions_.erase(hash);
-      return nullptr;
-    }
-
-    const bool sanity_check =
-        candidate->template Is<NodeT>() &&
-        static_cast<size_t>(candidate->input_count()) == inputs.size();
-    DCHECK_IMPLIES(sanity_check,
-                   (StaticPropertiesForOpcode(op) & candidate->properties()) ==
-                       candidate->properties());
-    const bool epoch_check = !Node::needs_epoch_check(op) ||
-                             effect_epoch_ <= it->second.effect_epoch;
-    if (sanity_check && epoch_check) {
-      if (static_cast<NodeT*>(candidate)->options() ==
-          std::forward_as_tuple(std::forward<Args>(args)...)) {
-        int i = 0;
-        for (const auto& inp : inputs) {
-          if (inp->UnwrapIdentities() !=
-              candidate->input(i).node()->UnwrapIdentities()) {
-            break;
-          }
-          i++;
-        }
-        if (static_cast<size_t>(i) == inputs.size()) {
-          return static_cast<NodeT*>(candidate);
-        }
-      }
-    }
-    if (!epoch_check) {
-      available_expressions_.erase(hash);
+    NodeBase* candidate = FindCandidateExpression(
+        hash, op, Node::needs_epoch_check(op), base::VectorOf(inputs));
+    if (candidate != nullptr &&
+        static_cast<NodeT*>(candidate)->options() ==
+            std::forward_as_tuple(std::forward<Args>(args)...)) {
+      return static_cast<NodeT*>(candidate);
     }
     return nullptr;
   }
@@ -770,26 +768,27 @@ class KnownNodeAspects {
     SmallZoneVector<LoadedContextSlotsKey, 8> aliased_slots;
   };
 
-  void UpdateMayHaveAliasingContexts(compiler::JSHeapBroker* broker,
-                                     LocalIsolate* local_isolate,
-                                     ValueNode* context);
+  V8_EXPORT_PRIVATE void UpdateMayHaveAliasingContexts(
+      compiler::JSHeapBroker* broker, LocalIsolate* local_isolate,
+      ValueNode* context);
 
-  ContextStoreResult RecordContextSlotStore(Graph* graph, ValueNode* context,
-                                            int offset, ValueNode* value,
-                                            MaybeAssignedFlag assigned);
+  V8_EXPORT_PRIVATE ContextStoreResult
+  RecordContextSlotStore(Graph* graph, ValueNode* context, int offset,
+                         ValueNode* value, MaybeAssignedFlag assigned);
 
   // Returns the value in the cache if exists without adding a new cache entry.
   ValueNode* TryGetContextCachedValue(ValueNode* context, int offset,
                                       MaybeAssignedFlag assigned) {
+    LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
     auto& map = (assigned == kMaybeAssigned) ? loaded_context_slots_
                                              : loaded_context_constants_;
-    auto it = std::as_const(map).find({context, offset});
+    auto it = std::as_const(map).find(key);
     if (it == map.end()) return nullptr;
     ValueNode* value = it->second;
     if (value) {
-      ValueNode* unwrapped = value->UnwrapIdentities();
+      ValueNode* unwrapped = value->UnwrapAliases();
       if (unwrapped != value) [[unlikely]] {
-        map.find({context, offset})->second = unwrapped;
+        map.find(key)->second = unwrapped;
         return unwrapped;
       }
     }
@@ -800,24 +799,21 @@ class KnownNodeAspects {
   // insertions, erasures, merges, or `Clone()` on the context cache map.
   ValueNode*& GetContextCachedValue(ValueNode* context, int offset,
                                     MaybeAssignedFlag assigned) {
-    ValueNode*& cached_value =
-        (assigned == kMaybeAssigned)
-            ? loaded_context_slots_[{context, offset}]
-            : loaded_context_constants_[{context, offset}];
+    LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
+    ValueNode*& cached_value = (assigned == kMaybeAssigned)
+                                   ? loaded_context_slots_[key]
+                                   : loaded_context_constants_[key];
     if (cached_value) {
-      cached_value = cached_value->UnwrapIdentities();
+      cached_value = cached_value->UnwrapAliases();
     }
     return cached_value;
   }
   bool HasContextCacheValue(ValueNode* context, int offset,
                             MaybeAssignedFlag assigned) const {
+    LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
     return (assigned == kMaybeAssigned)
-               ? loaded_context_slots_.contains({context, offset})
-               : loaded_context_constants_.contains({context, offset});
-  }
-  bool IsContextCacheEmpty(MaybeAssignedFlag assigned) const {
-    return (assigned == kMaybeAssigned) ? loaded_context_slots_.empty()
-                                        : loaded_context_constants_.empty();
+               ? loaded_context_slots_.contains(key)
+               : loaded_context_constants_.contains(key);
   }
 
   static bool BuiltinInvalidatesKNA(Builtin builtin) {
@@ -959,15 +955,23 @@ class KnownNodeAspects {
     return EnsureTypeResult::kTypeUpdated;
   }
 
-  bool SetContextCachedValue(ValueNode* context, int offset, ValueNode* value,
+  void UpdateMayHaveAliasingContexts(compiler::JSHeapBroker* broker,
+                                     LocalIsolate* local_isolate,
+                                     ValueNode* root, int depth);
+
+  bool SetContextCachedValue(LoadedContextSlotsKey key, ValueNode* value,
                              MaybeAssignedFlag assigned);
 
+  V8_EXPORT_PRIVATE NodeBase* FindCandidateExpression(
+      uint32_t hash, Opcode op, bool needs_epoch_check,
+      base::Vector<ValueNode* const> inputs);
+
   SmallZoneVector<LoadedContextSlotsKey, 8> ClearAliasedContextSlotsFor(
-      Graph* graph, ValueNode* context, int offset, ValueNode* value);
+      Graph* graph, LoadedContextSlotsKey key, ValueNode* value);
 
   bool MarkSingleMapAsStale(ValueNode* node, bool is_tracing_enabled);
 
-  template <bool kRemapValues, typename RemapFn>
+  template <bool kRemapValues, bool kCanonicalizeContexts, typename RemapFn>
   void RemapPropertyAndContextNodes(RemapFn&& remap);
 
   static constexpr uint32_t kEffectEpochForPureInstructions =
@@ -989,36 +993,30 @@ class KnownNodeAspects {
                             ValueNode* node) const {
     // We first check the KnownNodeAspects in order to return the most precise
     // type possible.
-    auto info = TryGetInfoFor(node);
+    NodeType static_type = node->GetStaticType(broker);
+    DCHECK(NodeTypeIs(static_type, GetCanonical(node)->GetStaticType(broker)));
+    const NodeInfo* info = TryGetInfoFor(node);
     if (info == nullptr) {
       // If this node has no NodeInfo (or not known type in its NodeInfo), we
       // fall back to its static type.
-      return node->GetStaticType(broker);
+      return static_type;
     }
-    NodeType actual_type =
-        IntersectType(info->type(), node->GetStaticType(broker));
-    if (node->Is<ReturnedValue>()) {
-      // The returned value might be more precise than the one stored in the
-      // node info.
-      actual_type = IntersectType(
-          actual_type, GetTypeUnchecked(broker, node->input_node(0)));
-    }
-#ifdef DEBUG
-    NodeType static_type = node->GetStaticType(broker);
-    // TODO(428667907): Ideally we should bail out early for the kNone type.
-    if (!NodeTypeIs(actual_type, static_type, NodeTypeIsVariant::kAllowNone)) {
-      // In case we needed a numerical alternative of a smi value, the type
-      // must generalize. In all other cases the node info type should reflect
-      // the actual type.
-      DCHECK(static_type == NodeType::kSmi &&
-             actual_type == NodeType::kNumber &&
-             !TryGetInfoFor(node)->alternative().has_none());
-    }
-#endif  // DEBUG
-    return actual_type;
+    return IntersectType(info->type(), static_type);
   }
 
   KNAPool* pool_;
+  // Keys and values in the property and context caches are unwrapped with
+  // UnwrapAliases() on insert and lookup, and context keys also walk
+  // PREVIOUS_INDEX loads to anchor on (root, depth, offset). Only
+  // RecordKnownProperty strips conversions too (Unwrap()), while other writes
+  // keep conversions to preserve type checks (e.g. Smi vs. HeapNumber).
+  //
+  // A key can still turn into an alias later (e.g. when MergeDeadLoop
+  // collapses a loop Phi). Lookups just miss that old entry until
+  // UnwrapAliasesInKeys() re-keys the maps; for context slots, stale entries
+  // are also cleared on store and filtered at loop headers so they cannot
+  // expose outdated values.
+  //
   // Valid across side-effecting calls, as long as we install a dependency.
   LoadedPropertyMap loaded_constant_properties_;
   // Flushed after side-effecting calls.
@@ -1043,7 +1041,6 @@ class KnownNodeAspects {
   ContextSlotLoadsAlias may_have_aliasing_contexts_;
   uint32_t effect_epoch_;
   NodeInfos node_infos_;
-  VirtualObjectList virtual_objects_;
 
   friend struct KNAPool;
   explicit KnownNodeAspects(KNAPool* pool)
@@ -1057,8 +1054,7 @@ class KnownNodeAspects {
         side_effects_require_invalidation_(false),
         may_have_aliasing_contexts_(ContextSlotLoadsAlias::kNever),
         effect_epoch_(0),
-        node_infos_(&pool_->node_infos_pool),
-        virtual_objects_() {}
+        node_infos_(&pool_->node_infos_pool) {}
   // Copy constructor is defaulted but private so that we explicitly call the
   // Clone method.
   KnownNodeAspects(const KnownNodeAspects& other) V8_NOEXCEPT = default;
@@ -1066,16 +1062,41 @@ class KnownNodeAspects {
   KnownNodeAspects(const KnownNodeAspects& other, bool optimistic_initial_state,
                    LoopEffects* loop_effects);
 
+  // Note: the returned `PropertyObjectMap&` reference is invalidated by
+  // subsequent insertions, erasures, merges, or `Clone()` on the outer
+  // `LoadedPropertyMap`.
+  PropertyObjectMap& GetLoadedPropertiesForKey(PropertyConstness constness,
+                                               PropertyKey key) {
+    LoadedPropertyMap& properties = constness == PropertyConstness::kConst
+                                        ? loaded_constant_properties_
+                                        : loaded_properties_;
+    // Try to get loaded_properties[key] if it already exists, otherwise
+    // construct loaded_properties[key] = PropertyObjectMap{pool}.
+    return properties.try_emplace(key, &pool_->property_object_pool)
+        .first->second;
+  }
+
   ValueNode* TryFindLoadedProperty(const LoadedPropertyMap& properties,
                                    ValueNode* lookup_start_object,
                                    PropertyKey name) const {
     auto props_for_name = properties.find(name);
     if (props_for_name == properties.end()) return nullptr;
 
-    auto it = props_for_name->second.find(lookup_start_object);
+    auto it = props_for_name->second.find(lookup_start_object->UnwrapAliases());
     if (it == props_for_name->second.end()) return nullptr;
 
-    return it->second->UnwrapIdentities();
+    return it->second->UnwrapAliases();
+  }
+
+  static bool IsCanonical(const ValueNode* node) {
+    if (node->IsAlias()) return false;
+    // Only tagging and untagging conversions can be canonical; untagged-to-
+    // untagged conversions are always unwrapped by GetCanonical.
+    if (node->is_conversion()) {
+      return node->is_tagged() !=
+             node->input_node(0)->UnwrapAliases()->is_tagged();
+    }
+    return true;
   }
 
   // GetCanonical is used to ensure that nodes in the same conversion chain (eg,
@@ -1095,14 +1116,15 @@ class KnownNodeAspects {
   // TODO(496266449): Simply use `Unwrap` once `kTagged` is split into
   // `kTaggedSigned` and `kTaggedPointer` representations.
   static ValueNode* GetCanonical(ValueNode* node) {
-    node = node->UnwrapIdentitiesAndReturnedValues();
-    if (node->is_tagged()) return node;
-    while (node->is_conversion()) {
-      ValueNode* input =
-          node->input_node(0)->UnwrapIdentitiesAndReturnedValues();
-      if (input->is_tagged()) break;
-      node = input;
+    node = node->UnwrapAliases();
+    if (!node->is_tagged()) {
+      while (node->is_conversion()) {
+        ValueNode* input = node->input_node(0)->UnwrapAliases();
+        if (input->is_tagged()) break;
+        node = input;
+      }
     }
+    DCHECK(IsCanonical(node));
     return node;
   }
 

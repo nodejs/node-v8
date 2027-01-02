@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <iterator>
 
 #include "src/execution/isolate.h"
 #include "src/flags/flags.h"
@@ -89,22 +90,18 @@ TEST_P(RandomNumberGeneratorTest, NextDoubleReturnsValueBetween0And1) {
 
 TEST(RandomNumberGenerator, NextSampleInvalidParam) {
   RandomNumberGenerator rng(123);
-  std::vector<uint64_t> sample;
-  ASSERT_DEATH_IF_SUPPORTED(sample = rng.NextSample(10, 11),
-                            FATAL_MSG("n <= max"));
+  ASSERT_DEATH_IF_SUPPORTED(USE(rng.NextSample(10, 11)), FATAL_MSG("n <= max"));
 }
 
 TEST(RandomNumberGenerator, NextSampleSlowInvalidParam1) {
   RandomNumberGenerator rng(123);
-  std::vector<uint64_t> sample;
-  ASSERT_DEATH_IF_SUPPORTED(sample = rng.NextSampleSlow(10, 11),
+  ASSERT_DEATH_IF_SUPPORTED(USE(rng.NextSampleSlow(10, 11)),
                             FATAL_MSG("max - excluded.size"));
 }
 
 TEST(RandomNumberGenerator, NextSampleSlowInvalidParam2) {
   RandomNumberGenerator rng(123);
-  std::vector<uint64_t> sample;
-  ASSERT_DEATH_IF_SUPPORTED(sample = rng.NextSampleSlow(5, 3, {0, 2, 3}),
+  ASSERT_DEATH_IF_SUPPORTED(USE(rng.NextSampleSlow(5, 3, {0, 2, 3})),
                             FATAL_MSG("max - excluded.size"));
 }
 
@@ -274,7 +271,7 @@ using RandomNumberGeneratorIsolateTest = v8::TestWithPlatform;
 static const int64_t kRandomSeeds[] = {-1, 1, 42, 100, 1234567890, 987654321};
 
 TEST_F(RandomNumberGeneratorIsolateTest, RandomSeedFlagIsUsed) {
-  for (unsigned n = 0; n < arraysize(kRandomSeeds); ++n) {
+  for (unsigned n = 0; n < std::size(kRandomSeeds); ++n) {
     FlagScope<int> flag_scope(&v8_flags.random_seed,
                               static_cast<int>(kRandomSeeds[n]));
     v8::IsolateWrapper isolate_wrapper(v8::kNoCounters);

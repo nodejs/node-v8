@@ -358,7 +358,7 @@ class LoopStackCheckElisionReducer : public Next {
       __ input_graph().stack_checks_to_remove();
   bool remove_stack_checks_ = !stack_checks_to_remove_.empty();
 
-  JSHeapBroker* broker_ = __ data() -> broker();
+  JSHeapBroker* broker_ = __ data()->broker();
 };
 
 template <class Next>
@@ -477,7 +477,7 @@ class LoopUnrollingReducer : public Next {
   void FixLoopPhis(const Block* input_graph_loop, Block* output_graph_loop,
                    const Block* backedge_block);
   bool IsRunningBuiltinPipeline() {
-    return __ data() -> pipeline_kind() == TurboshaftPipelineKind::kCSA;
+    return __ data()->pipeline_kind() == TurboshaftPipelineKind::kCSA;
   }
   bool StopUnrollingIfUnreachable(
       std::optional<Block*> output_graph_header = std::nullopt) {
@@ -510,7 +510,7 @@ class LoopUnrollingReducer : public Next {
       __ input_graph().stack_checks_to_remove();
 
   const Block* current_loop_header_ = nullptr;
-  JSHeapBroker* broker_ = __ data() -> broker();
+  JSHeapBroker* broker_ = __ data()->broker();
 };
 
 template <class Next>
@@ -536,10 +536,12 @@ bool LoopUnrollingReducer<Next>::PartiallyUnrollLoop(const Block* header) {
   ScopedModification<bool> set_true(__ turn_loop_without_backedge_into_merge(),
                                     false);
 
-  // We remove the stack check of all iterations but the last one.
   // Emitting the 1st iteration of the loop (with a proper loop header). We
-  // remove the stack check of all iterations except the last one.
-  ScopedModification<bool> skip_stack_checks(&skip_next_stack_check_, true);
+  // remove the stack check of all iterations except the last one, so keep it
+  // when `unroll_count == 1` (LoopStackCheckElisionReducer still drops it if
+  // the loop is in `stack_checks_to_remove_`).
+  ScopedModification<bool> skip_stack_checks(&skip_next_stack_check_,
+                                             unroll_count > 1);
   TRACE("> Emitting first iteraton (with header)");
   Block* output_graph_header =
       __ CloneSubGraph(loop_body, /* keep_loop_kinds */ true);

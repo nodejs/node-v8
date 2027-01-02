@@ -1,8 +1,13 @@
 {
   "d8_extra_args": ["--no-turbofan", "--no-maglev", "--no-sparkplug"],
-  "selection": {"seeds": {"strategy": "rarity"}, "partners": {"strategy": "rarity-partner"}, "mutators": {"strategy": "adaptive"},
+  "randomize_d8_flags": true,
+  "d8_flag_profile": "runtime",
+  "selection": {"seeds": {"strategy": "rarity"}, "partners": {"strategy": "rarity-partner"}, "mutators": {"strategy": "adaptive", "params": {"weights": {"WideBytecodeWrapper": 0.25}}},
     "generators": {"strategy": "adaptive", "params": {"weights": {
       "JitOptimize": 0, "JitBaseline": 0, "Deopt": 0, "OsrLoop": 0, "JitTricky": 0, "LazyDeopt": 0,
-      "PropertyStore": 6, "DefineProperty": 4, "ShapeChange": 4, "PrototypeSet": 3, "ProxyDecl": 3,
-      "FreezeSeal": 2}}}}
+      "PropertyStore": 6, "DefineProperty": 4, "ShapeChange": 4, "ElementsKind": 4,
+      "PrototypeSet": 3, "ProxyDecl": 3, "PropertyDelete": 3, "ForIn": 3, "Iteration": 3,
+      "ConstructorFunctionDecl": 3, "FreezeSeal": 2, "Gc": 2, "SerializerRoundTrip": 2,
+      "RegExpPaths": 1, "RealmEval": 1, "ProtoAssignSeq": 1, "StringOps": 3, "StringReprOps": 3, "HeapObjectVerify": 2, "ScopedDebugger": 2, "StringCodecSearch": 2, "CollectionProtoContext": 2}}}},
+  "tunables": {"prelude.on_demand": 1, "explore.timeout_factor": 1, "salvage.chance": 0, "generators.DefineProperty.element_key_chance": 0.33, "generators.GeneratorIterate.async_chance": 0.25, "generators.GeneratorIterate.delegate_chance": 0.35, "generators.RealmEval.lifecycle_chance": 0.5, "generators.RealmEval.shared_chance": 0.5}
 }

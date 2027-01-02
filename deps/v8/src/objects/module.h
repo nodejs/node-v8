@@ -7,6 +7,7 @@
 
 #include "include/v8-script.h"
 #include "include/v8-template.h"
+#include "src/common/globals.h"
 #include "src/objects/js-objects.h"
 #include "src/objects/objects.h"
 #include "src/objects/struct.h"
@@ -140,6 +141,34 @@ V8_OBJECT class Module : public HeapObject {
   // i.e. has a top-level await.
   V8_WARN_UNUSED_RESULT bool IsGraphAsync(Isolate* isolate) const;
 
+  // Implementation of ReadyForSyncExecution from the import defer proposal:
+  // returns whether this module's graph can be evaluated synchronously now,
+  // i.e. it reaches no module that is evaluating, synchronously or
+  // asynchronously, and no unevaluated module with top-level await. The
+  // module's status must be at least kLinked.
+  //
+  // Does not allocate on the V8 heap, and uses constant native stack whatever
+  // the depth of the graph.
+  V8_EXPORT_PRIVATE V8_WARN_UNUSED_RESULT bool ReadyForSyncExecution(
+      Isolate* isolate) const;
+
+  // Returns true if this module and its whole strongly connected component
+  // finished evaluating without an error, i.e. the spec's
+  // IsModuleSCCEvaluated(module) is true and module.[[CycleRoot]] has no
+  // [[EvaluationError]]. The module's own status is not enough for that: with
+  // top-level await in a cycle, a module is already kEvaluated while its cycle
+  // root is still kEvaluatingAsync, and it stays kEvaluated if the root fails
+  // afterwards.
+  //
+  // Safe to call from background compiler threads, where a stale read only
+  // yields false.
+  V8_WARN_UNUSED_RESULT bool IsSCCEvaluatedSuccessfully() const;
+
+  // Returns the status of this module's [[CycleRoot]], or the module's own
+  // status if it has none: a module only gets a cycle root once its strongly
+  // connected component leaves the DFS stack of its evaluation.
+  Status GetCycleRootStatus() const;
+
   struct UserResolveCallbacks {
     v8::Module::ResolveModuleCallback module_callback = nullptr;
     v8::Module::ResolveSourceCallback source_callback = nullptr;
@@ -177,7 +206,7 @@ V8_OBJECT class Module : public HeapObject {
   static Handle<Cell> GetModuleNamespaceCell(
       Isolate* isolate, Handle<Module> module,
       ModuleImportPhase phase = ModuleImportPhase::kEvaluation);
-  static DirectHandle<JSModuleNamespace> GetModuleNamespace(
+  V8_EXPORT_PRIVATE static DirectHandle<JSModuleNamespace> GetModuleNamespace(
       Isolate* isolate, Handle<Module> module,
       ModuleImportPhase phase = ModuleImportPhase::kEvaluation);
 
@@ -187,16 +216,38 @@ V8_OBJECT class Module : public HeapObject {
   inline void set_hash(int value);
 
   inline Status status() const;
+  // Background compiler threads read the status with relaxed loads, which pair
+  // with the relaxed stores in set_status. They give no ordering: a reader
+  // must only use the status as a monotonic flag, and must check any other
+  // state it depends on (e.g. export cells) itself.
+  inline Status status(RelaxedLoadTag) const;
 
   inline Tagged<UnionOf<Cell, Undefined>> module_namespace() const;
+  inline Tagged<UnionOf<Cell, Undefined>> module_namespace(
+      AcquireLoadTag) const;
   inline void set_module_namespace(
       Tagged<UnionOf<Cell, Undefined>> value,
       WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
+  inline void set_module_namespace(
+      Tagged<UnionOf<Cell, Undefined>> value, ReleaseStoreTag,
+      WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
 
   inline Tagged<UnionOf<Cell, Undefined>> deferred_module_namespace() const;
+  inline Tagged<UnionOf<Cell, Undefined>> deferred_module_namespace(
+      AcquireLoadTag) const;
   inline void set_deferred_module_namespace(
       Tagged<UnionOf<Cell, Undefined>> value,
       WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
+  inline void set_deferred_module_namespace(
+      Tagged<UnionOf<Cell, Undefined>> value, ReleaseStoreTag,
+      WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
+
+  // Variant of ExportsFinalized() for background compiler threads. Once it
+  // returns true, {exports} is final and can be read without synchronizing
+  // with the main thread: GetModuleNamespace fetches the star exports before
+  // it publishes the namespace in the module's namespace cell, with release
+  // stores that the acquire loads here pair with.
+  inline bool ExportsFinalized(AcquireLoadTag) const;
 
   inline Tagged<UnionOf<JSPromise, Undefined>> top_level_capability() const;
 
@@ -242,15 +293,16 @@ V8_OBJECT class Module : public HeapObject {
   }
 
   // Dispatches [module] to the handler in [handlers...] whose
-  // Handle/DirectHandle<InState<ModuleT, kStates...>> parameter matches
-  // module->status(). Any status not handled by [handlers...] (including
-  // out-of-range values from heap corruption) crashes reliably, naming the
-  // actual and expected statuses in all build modes.
+  // Handle/DirectHandle/Tagged<InState<ModuleT, kStates...>> parameter
+  // matches module->status(). Any status not handled by [handlers...]
+  // (including out-of-range values from heap corruption) crashes reliably,
+  // naming the actual and expected statuses in all build modes.
   template <template <typename> class Holder, typename ModuleT,
             typename... Handlers>
     requires(std::is_base_of_v<Module, ModuleT> &&
              (std::is_same_v<Holder<ModuleT>, Handle<ModuleT>> ||
-              std::is_same_v<Holder<ModuleT>, DirectHandle<ModuleT>>))
+              std::is_same_v<Holder<ModuleT>, DirectHandle<ModuleT>> ||
+              std::is_same_v<Holder<ModuleT>, Tagged<ModuleT>>))
   static inline decltype(auto) MatchState(Holder<ModuleT> module,
                                           Handlers&&... handlers);
 
@@ -485,11 +537,14 @@ V8_OBJECT class JSModuleNamespace : public JSSpecialObject {
   // LookupIterator::MODULE_NAMESPACE state.
   static void MaybeCountMissingDefaultWithStarExport(LookupIterator* it);
 
-  // Return the (constant) property attributes for the referenced property,
-  // which is assumed to correspond to an export. If the export is
-  // uninitialized, schedule an exception and return Nothing.
-  static V8_WARN_UNUSED_RESULT Maybe<PropertyAttributes> GetPropertyAttributes(
-      LookupIterator* it);
+  // Checks [[GetOwnProperty]] invariants for a LookupIterator in
+  // LookupIterator::MODULE_NAMESPACE state: triggers deferred module
+  // evaluation if needed and throws ReferenceError if the key is an
+  // uninitialized export. Does not advance [it]; the caller's normal
+  // `for (;; it->Next())` loop advances into the underlying property (or
+  // restarts for non-masking interceptors).
+  static V8_WARN_UNUSED_RESULT ExceptionStatus
+  CheckGetOwnProperty(LookupIterator* it);
 
   static V8_WARN_UNUSED_RESULT Maybe<bool> DefineOwnProperty(
       Isolate* isolate, DirectHandle<JSModuleNamespace> o,
@@ -521,7 +576,7 @@ V8_OBJECT class JSDeferredModuleNamespace : public JSModuleNamespace {
   DECL_PRINTER(JSDeferredModuleNamespace)
   DECL_VERIFIER(JSDeferredModuleNamespace)
 
-  static void EvaluateModuleSync(
+  static V8_WARN_UNUSED_RESULT Maybe<void> EvaluateModuleSync(
       Isolate* isolate, DirectHandle<JSDeferredModuleNamespace> holder);
   static bool TriggersEvaluation(LookupIterator* it);
 

@@ -176,37 +176,46 @@ bool IsWellKnownSymbol(const Expression* key, std::string_view name) {
          property->name == name;
 }
 
-// The member `[key](...) {...}` of an object literal.
-Property* ComputedMethod(Tree* t, Expression* key, FunctionExpression* fn) {
-  Property* p = mk::Prop(t, key, fn, /*computed=*/true);
-  p->method = true;
-  return p;
+// The hook `Symbol.<name>` of an object literal: `[key](...) {...}`, or
+// `[key]: f` for another callable (see CodeGen::HookCallable).
+Property* SymbolHookProperty(CodeGen& cg, std::string_view name,
+                             FunctionExpression* fn, bool* foreign = nullptr) {
+  return cg.HookProperty(WellKnownSymbol(cg.tree(), name), /*computed=*/true,
+                         fn, CodeGen::HookResult(name), CodeGen::HookWork::kAny,
+                         foreign);
 }
 
-// True if the object literal has a computed method keyed `Symbol.<name>`.
-bool HasSymbolMethod(const ObjectExpression* object, std::string_view name) {
+// The value of the object literal under the computed key `Symbol.<name>`, or
+// nullptr.
+const Expression* SymbolHookOf(const ObjectExpression* object,
+                               std::string_view name) {
   for (const Node* node : object->properties) {
     const auto* p = node->As<Property>();
     if (p != nullptr && p->computed && IsWellKnownSymbol(p->key, name)) {
-      return true;
+      return p->value;
     }
   }
-  return false;
+  return nullptr;
 }
 
-// True if the class has an instance method keyed `Symbol.<name>`.
-bool HasSymbolMethod(const ClassData* cls, std::string_view name) {
+// The instance method or the field initializer of the class under the
+// computed key `Symbol.<name>`, or nullptr.
+const Expression* SymbolHookOf(const ClassData* cls, std::string_view name) {
   if (cls->body == nullptr) {
-    return false;
+    return nullptr;
   }
   for (const Node* node : cls->body->members) {
-    const auto* m = node->As<MethodDefinition>();
-    if (m != nullptr && m->computed && !m->is_static &&
-        IsWellKnownSymbol(m->key, name)) {
-      return true;
+    if (const auto* m = node->As<MethodDefinition>()) {
+      if (m->computed && !m->is_static && IsWellKnownSymbol(m->key, name)) {
+        return m->value;
+      }
+    } else if (const auto* f = node->As<PropertyDefinition>()) {
+      if (f->computed && !f->is_static && IsWellKnownSymbol(f->key, name)) {
+        return f->value;
+      }
     }
   }
-  return false;
+  return nullptr;
 }
 
 // The initializer of a visible variable: the `init` of `let/const/var name =
@@ -273,57 +282,72 @@ const ClassData* ClassOf(GenContext& ctx, std::string_view name) {
 }
 
 // The disposal that a value supports, judged from its initializer.
-enum class Disposal { kNone, kSync, kAsync };
+struct Disposal {
+  enum Kind { kNone, kSync, kAsync };
+  Kind kind = kNone;
+  // The hook is not a function literal. The disposal can fail.
+  bool may_fail = false;
+};
+
+// The disposal that the hooks of an object literal or of a class give.
+template <typename T>
+Disposal DisposalOfHooks(const T* owner) {
+  Disposal::Kind kind = Disposal::kSync;
+  const Expression* hook = SymbolHookOf(owner, "dispose");
+  if (hook == nullptr) {
+    kind = Disposal::kAsync;
+    hook = SymbolHookOf(owner, "asyncDispose");
+  }
+  if (hook == nullptr) {
+    return Disposal();
+  }
+  return Disposal{kind, !hook->Is<FunctionExpression>()};
+}
 
 Disposal DisposalOf(GenContext& ctx, const Expression* init) {
   if (init == nullptr) {
-    return Disposal::kNone;
+    return Disposal();
   }
   if (const auto* object = init->As<ObjectExpression>()) {
-    if (HasSymbolMethod(object, "dispose")) {
-      return Disposal::kSync;
-    }
-    return HasSymbolMethod(object, "asyncDispose") ? Disposal::kAsync
-                                                   : Disposal::kNone;
+    return DisposalOfHooks(object);
   }
   const auto* n = init->As<NewExpression>();
   if (n == nullptr || n->callee == nullptr) {
-    return Disposal::kNone;
+    return Disposal();
   }
   const ClassData* cls = nullptr;
   if (const auto* callee = n->callee->As<Identifier>()) {
     if (callee->name == "DisposableStack") {
-      return Disposal::kSync;
+      return Disposal{Disposal::kSync, false};
     }
     if (callee->name == "AsyncDisposableStack") {
-      return Disposal::kAsync;
+      return Disposal{Disposal::kAsync, false};
     }
     cls = ClassOf(ctx, callee->name);
   } else if (const auto* expression = n->callee->As<ClassExpression>()) {
     cls = expression;
   }
-  if (cls == nullptr) {
-    return Disposal::kNone;
-  }
-  if (HasSymbolMethod(cls, "dispose")) {
-    return Disposal::kSync;
-  }
-  return HasSymbolMethod(cls, "asyncDispose") ? Disposal::kAsync
-                                              : Disposal::kNone;
+  return cls != nullptr ? DisposalOfHooks(cls) : Disposal();
 }
+
+// A visible variable that holds a disposable value.
+struct DisposableVariable {
+  std::string_view name;
+  bool may_fail = false;  // see Disposal
+};
 
 // The visible variables that hold disposable values. With `async_ok`, the
 // values that have only [Symbol.asyncDispose] count too (`await using`).
-std::vector<std::string_view> VisibleDisposables(GenContext& ctx,
-                                                 bool async_ok) {
-  std::vector<std::string_view> names;
+std::vector<DisposableVariable> VisibleDisposables(GenContext& ctx,
+                                                   bool async_ok) {
+  std::vector<DisposableVariable> variables;
   for (const Variable& v : ctx.visible) {
-    Disposal d = DisposalOf(ctx, InitializerOf(ctx, v));
-    if (d == Disposal::kSync || (async_ok && d == Disposal::kAsync)) {
-      names.push_back(v.name);
+    const Disposal d = DisposalOf(ctx, InitializerOf(ctx, v));
+    if (d.kind == Disposal::kSync || (async_ok && d.kind == Disposal::kAsync)) {
+      variables.push_back({v.name, d.may_fail});
     }
   }
-  return names;
+  return variables;
 }
 
 // True for `new ArrayBuffer(n, {maxByteLength: m})` and for the same with a
@@ -489,7 +513,7 @@ bool GenBuiltinInstanceDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
       break;
   }
   if (type == JsType::kUnknown) {
-    type = Builder::GuessType(value);
+    type = ctx.builder.GuessExpressionType(value);
   }
   Push(out, cg.Declare(value, type, "o"));
   return true;
@@ -519,11 +543,24 @@ REDLINE_TUNABLE(kConstructorFunctionDeclVariableChance,
                 "generators.ConstructorFunctionDecl.variable_chance", 0.8, 0, 1,
                 "probability that a stored value is a visible variable or a "
                 "parameter rather than an integer literal");
+REDLINE_TUNABLE(kConstructorFunctionDeclNewTargetChance,
+                "generators.ConstructorFunctionDecl.new_target_chance", 0.35, 0,
+                1, "probability that the constructor adds a new.target guard");
+REDLINE_TUNABLE(kConstructorFunctionDeclThisCtorChance,
+                "generators.ConstructorFunctionDecl.this_ctor_chance", 0.3, 0,
+                1,
+                "probability that the constructor inspects new.target or "
+                "this.constructor");
+REDLINE_TUNABLE(kConstructorFunctionDeclDirectCallChance,
+                "generators.ConstructorFunctionDecl.direct_call_chance", 0.35,
+                0, 1,
+                "probability that a guarded constructor also runs without new");
 
-// `function C(a, b) { this.x = a; this.y = v; }` and 1-4 instances, after
-// Fuzzilli's ObjectConstructorGenerator (CodeGenerators.swift:666). The
-// body only stores values, so the constructor calls cannot throw.
+// `function C(a, b) { this.x = a; this.y = v; }` and 1 to 4 instances, after
+// Fuzzilli's `ObjectConstructorGenerator` (`CodeGenerators.swift:666`). The
+// body stores values and optionally guards `new.target`, so calls stay safe.
 bool GenConstructorFunctionDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
+  const bool outer_cannot_throw = ctx.cannot_throw;
   CannotThrowScope safe(ctx);
   Random& r = ctx.rng();
   Tree* t = T(ctx);
@@ -551,6 +588,28 @@ bool GenConstructorFunctionDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
       1 + r.SmallCount(kConstructorFunctionDeclMaxProperties.AsInt() - 1);
   std::vector<std::string_view> used;
   Statements body;
+  const bool has_guard = r.Chance(kConstructorFunctionDeclNewTargetChance());
+  if (has_guard) {
+    MemberExpression* opt_ctor = mk::Member(t, mk::This(t), "constructor");
+    opt_ctor->optional = true;
+    Expression* fallback = mk::Logical(
+        t, LogicalOp::kOr, mk::Chain(t, opt_ctor), mk::Id(t, "Object"));
+    body.push_back(
+        mk::If(t, mk::Unary(t, UnaryOp::kNot, mk::NewTarget(t)),
+               mk::Block(t, {mk::Return(t, mk::New(t, fallback, {}))})));
+  }
+  if (r.Chance(kConstructorFunctionDeclThisCtorChance())) {
+    if (r.Coin()) {
+      std::string_view nt = ctx.builder.FreshName("nt");
+      body.push_back(mk::Const(t, nt, mk::NewTarget(t)));
+      nested.Declare(nt, JsType::kClass, true);
+    } else {
+      std::string_view tc = ctx.builder.FreshName("tc");
+      body.push_back(
+          mk::Const(t, tc, mk::Member(t, mk::This(t), "constructor")));
+      nested.Declare(tc, JsType::kClass, true);
+    }
+  }
   for (int i = 0; i < count; i++) {
     std::string_view property = ctx.env.property_names()[r.Index(pool)];
     if (std::find(used.begin(), used.end(), property) != used.end() ||
@@ -582,6 +641,15 @@ bool GenConstructorFunctionDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
       args.push_back(cg.Value(JsType::kUnknown, 1));
     }
     Push(out, cg.Declare(mk::New(t, mk::Id(t, name), std::move(args)),
+                         JsType::kObject, "o"));
+  }
+  if (has_guard && !outer_cannot_throw &&
+      r.Chance(kConstructorFunctionDeclDirectCallChance())) {
+    std::vector<Expression*> args;
+    for (int k = 0; k < np; k++) {
+      args.push_back(cg.Value(JsType::kUnknown, 1));
+    }
+    Push(out, cg.Declare(mk::Call(t, mk::Id(t, name), std::move(args)),
                          JsType::kObject, "o"));
   }
   return true;
@@ -655,23 +723,26 @@ bool GenIterableDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
                                 mk::Binary(t, BinaryOp::kLessThan,
                                            mk::Id(t, counter), mk::Num(t, 0))),
                        mk::Prop(t, "value", value)})));
+    // Without this counter, a loop over the iterable does not end.
     std::vector<Node*> iterator = {
-        mk::Method(t, "next", mk::Function(t, "", {}, std::move(next_body)))};
+        cg.HookProperty("next", mk::Function(t, "", {}, std::move(next_body)),
+                        CodeGen::HookResult("next"), CodeGen::HookWork::kKeep)};
     if (r.Chance(kIterableDeclReturnChance())) {
-      iterator.push_back(mk::Method(
-          t, "return",
+      iterator.push_back(cg.HookProperty(
+          "return",
           mk::Function(
               t, "", {},
-              {mk::Return(t, mk::Object(t, {mk::Prop(t, "done",
-                                                     mk::Bool(t, true))}))})));
+              {mk::Return(
+                  t, mk::Object(t, {mk::Prop(t, "done", mk::Bool(t, true))}))}),
+          CodeGen::HookResult("return")));
     }
     method = mk::Function(
         t, "", {},
         {mk::Let(t, counter, mk::Num(t, static_cast<double>(count))),
          mk::Return(t, mk::Object(t, std::move(iterator)))});
   }
-  Expression* iterable = mk::Object(
-      t, {ComputedMethod(t, WellKnownSymbol(t, "iterator"), method)});
+  Expression* iterable =
+      mk::Object(t, {SymbolHookProperty(cg, "iterator", method)});
   Push(out, cg.Declare(iterable, JsType::kObject, "it"));
   return true;
 }
@@ -723,6 +794,30 @@ FunctionExpression* DisposeMethod(GenContext& ctx, CodeGen& cg, bool is_async,
   return mk::Function(t, "", {}, std::move(body), is_async, false);
 }
 
+// The hook `Symbol.<name>` of a class body: a method, or a field for another
+// callable. A field initializer has no `arguments`, and it runs in `new C()`.
+Node* SymbolHookMember(GenContext& ctx, std::string_view name,
+                       FunctionExpression* fn) {
+  Tree* t = T(ctx);
+  GenContext field_ctx = ctx.Nested(true, true, false, false);
+  field_ctx.syntax.strict = true;
+  field_ctx.syntax.in_class_field = true;
+  field_ctx.syntax.has_arguments = false;
+  field_ctx.cannot_throw = ctx.cannot_throw;
+  CodeGen cg(field_ctx);
+  Expression* callable = cg.HookCallable(fn, CodeGen::HookResult(name));
+  if (callable == fn) {
+    MethodDefinition* method = mk::ClassMethod(t, WellKnownSymbol(t, name), fn,
+                                               MethodKind::kMethod, false);
+    method->computed = true;
+    return method;
+  }
+  PropertyDefinition* field =
+      mk::ClassField(t, WellKnownSymbol(t, name), callable, false);
+  field->computed = true;
+  return field;
+}
+
 // A value with [Symbol.dispose] (or [Symbol.asyncDispose]). It is an object
 // literal, after Fuzzilli's DisposableGenerator and AsyncDisposableGenerator
 // (CodeGenerators.swift:3574, :3583). Or it is an instance of a class with
@@ -739,17 +834,14 @@ bool GenDisposableValue(GenContext& ctx, CodeGen& cg, Statements* out,
   FunctionExpression* method = DisposeMethod(ctx, cg, async_method, in_class);
   if (in_class) {
     std::string_view cls = ctx.builder.FreshName("D");
-    MethodDefinition* member = mk::ClassMethod(
-        t, WellKnownSymbol(t, symbol), method, MethodKind::kMethod, false);
-    member->computed = true;
-    Push(out, mk::ClassDecl(t, cls, nullptr, {member}));
+    Push(out, mk::ClassDecl(t, cls, nullptr,
+                            {SymbolHookMember(ctx, symbol, method)}));
     ctx.Declare(cls, JsType::kClass);
     Push(out, cg.Declare(mk::New(t, mk::Id(t, cls), {}), JsType::kObject,
                          is_async ? "ad" : "d"));
     return true;
   }
-  Expression* value =
-      mk::Object(t, {ComputedMethod(t, WellKnownSymbol(t, symbol), method)});
+  Expression* value = mk::Object(t, {SymbolHookProperty(cg, symbol, method)});
   Push(out, cg.Declare(value, JsType::kObject, is_async ? "ad" : "d"));
   return true;
 }
@@ -853,7 +945,7 @@ bool GenResizableBufferDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
   Tree* t = T(ctx);
   const BufferPlan plan = RandomBufferPlan(ctx);
   Expression* buffer = NewResizableBuffer(t, plan);
-  Push(out, cg.Declare(buffer, Builder::GuessType(buffer),
+  Push(out, cg.Declare(buffer, ctx.builder.GuessExpressionType(buffer),
                        plan.shared ? "gsab" : "rab"));
   std::string_view name = LastDeclared(ctx);
   Expression* view =
@@ -875,8 +967,10 @@ REDLINE_TUNABLE(kSpecialValueSliceMaxOffset,
 // A string long enough for the string shape natives: they return
 // undefined for short strings. One-byte and two-byte, as in Fuzzilli.
 Expression* LongString(GenContext& ctx) {
-  return mk::Str(T(ctx), ctx.rng().Coin() ? "Long enough 1-byte string"
-                                          : "Long eno\xC2\xB5gh 2-byte string");
+  // Use `U+20AC` so the second string has a two-byte representation.
+  return mk::Str(T(ctx), ctx.rng().Coin()
+                             ? "Long enough 1-byte string"
+                             : "Long eno\xE2\x82\xACgh 2-byte string");
 }
 
 // A string operand for %ConstructConsString and its relatives.
@@ -887,6 +981,11 @@ Expression* StringOperand(GenContext& ctx, CodeGen& cg) {
     }
   }
   return ctx.rng().Coin() ? LongString(ctx) : cg.String();
+}
+
+// Picks either `StringOperand` or `LongString` for length-sensitive natives.
+Expression* LongOrStringOperand(GenContext& ctx, CodeGen& cg) {
+  return ctx.rng().Coin() ? StringOperand(ctx, cg) : LongString(ctx);
 }
 
 // A number made by a native: the hole NaN, the undefined NaN, or a heap
@@ -919,21 +1018,29 @@ Expression* SpecialString(GenContext& ctx, CodeGen& cg) {
     case 1:
       return mk::Native(
           t, "ConstructSlicedString",
-          {LongString(ctx),
+          {LongOrStringOperand(ctx, cg),
            mk::Num(t, static_cast<double>(ctx.rng().Range(
                           1, kSpecialValueSliceMaxOffset.AsInt())))});
     case 2:
       return mk::Native(t, "ConstructInternalizedString",
                         {StringOperand(ctx, cg)});
     default:
-      return mk::Native(t, "ConstructThinString", {LongString(ctx)});
+      return mk::Native(t, "ConstructThinString",
+                        {LongOrStringOperand(ctx, cg)});
   }
 }
 
 // A Wasm GC object (V8CommonProfile.swift:290-296). It is opaque: loads
 // give undefined, and stores and conversions throw.
 Expression* SpecialObject(GenContext& ctx) {
-  return mk::Native(T(ctx), ctx.rng().Coin() ? "WasmStruct" : "WasmArray", {});
+  switch (ctx.rng().Index(3)) {
+    case 0:
+      return mk::Native(T(ctx), "WasmStruct", {});
+    case 1:
+      return mk::Native(T(ctx), "WasmArray", {});
+    default:
+      return mk::Native(T(ctx), "GetUndetectable", {});
+  }
 }
 
 REDLINE_TUNABLE(kSpecialValueDeclObjectChance,
@@ -992,6 +1099,635 @@ Expression* MaybeSpecialValue(CodeGen& cg, JsType type) {
 }
 
 namespace {
+
+// --- StringReprOps ----------------------------------------------------------
+
+REDLINE_TUNABLE(kStringReprOpsReuseChance,
+                "generators.StringReprOps.reuse_chance", 0.3, 0, 1,
+                "probability to reuse a visible string or object, or add a "
+                "second dynamic string");
+REDLINE_TUNABLE(kStringReprOpsMinOps, "generators.StringReprOps.min_ops", 2, 1,
+                16, "fewest operations in StringReprOps");
+REDLINE_TUNABLE(kStringReprOpsMaxOps, "generators.StringReprOps.max_ops", 6, 1,
+                32, "most operations in StringReprOps");
+REDLINE_TUNABLE(kStringReprOpsMaxRepeat, "generators.StringReprOps.max_repeat",
+                16, 1, 64,
+                "largest repeat count or pad length in StringReprOps");
+
+// Builds a runtime string expression from `CodeGen::String`.
+Expression* DynamicString(GenContext& ctx, CodeGen& cg) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  const int max_rep = kStringReprOpsMaxRepeat.AsInt();
+  switch (r.Index(5)) {
+    case 0: {
+      Expression* recv = cg.String();
+      const double count = static_cast<double>(r.Range(1, max_rep));
+      return mk::CallMethod(t, recv, "repeat", {mk::Num(t, count)});
+    }
+    case 1: {
+      Expression* first = cg.String();
+      Expression* second = cg.String();
+      return mk::CallMethod(t, mk::Array(t, {first, second}), "join",
+                            {mk::Str(t, "")});
+    }
+    case 2: {
+      Expression* recv = cg.String();
+      const char* method = r.Coin() ? "padEnd" : "padStart";
+      const double len = static_cast<double>(r.Range(1, max_rep));
+      Expression* pad = cg.String();
+      return mk::CallMethod(t, recv, method, {mk::Num(t, len), pad});
+    }
+    case 3: {
+      Expression* recv = cg.String();
+      const char* method = r.Coin() ? "toUpperCase" : "toLowerCase";
+      return mk::CallMethod(t, recv, method, {});
+    }
+    default: {
+      Expression* tail = cg.String();
+      return mk::CallMethod(t, mk::Array(t, {mk::Str(t, "\xE2\x82\xAC"), tail}),
+                            "join", {mk::Str(t, "")});
+    }
+  }
+}
+
+// Exercises V8 string representations, encoding helpers, and string consumers.
+bool GenStringReprOps(GenContext& ctx, CodeGen& cg, Statements* out) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  std::vector<std::string_view> pool;
+
+  auto emit_guarded = [&](Expression* expr, JsType type,
+                          std::string_view prefix) {
+    for (Statement* stmt : cg.DeclareGuarded(expr, type, prefix)) {
+      Push(out, stmt);
+    }
+  };
+  // Initialize with `fallback` so a thrown call keeps a string in `pool`.
+  auto emit_guarded_string = [&](Expression* expr, std::string_view fallback) {
+    const std::string_view name = ctx.builder.FreshName("s");
+    Push(out, mk::Let(t, name, mk::Id(t, fallback)));
+    Push(out, mk::Try(t, {cg.Stmt(mk::Assign(t, mk::Id(t, name), expr))},
+                      ctx.builder.FreshName("e"), {}));
+    ctx.Declare(name, JsType::kString);
+    pool.push_back(name);
+  };
+  auto emit_try_stmt = [&](Expression* expr) {
+    Push(out, mk::Try(t, {cg.Stmt(expr)}, ctx.builder.FreshName("e"), {}));
+  };
+  auto emit_let = [&](Expression* expr, JsType type, std::string_view prefix) {
+    const std::string_view name = ctx.builder.FreshName(prefix);
+    Push(out, mk::Let(t, name, expr));
+    ctx.Declare(name, type);
+    return name;
+  };
+  auto emit_let_string = [&](Expression* expr) {
+    pool.push_back(emit_let(expr, JsType::kString, "s"));
+  };
+  // Keep `fallback` when a fuzz-checked native returns `undefined`.
+  auto emit_native_string = [&](Expression* expr, std::string_view fallback) {
+    emit_let_string(
+        mk::Logical(t, LogicalOp::kNullish, expr, mk::Id(t, fallback)));
+  };
+
+  if (r.Chance(kStringReprOpsReuseChance())) {
+    if (Identifier* id = VariableOfTypes(ctx, {JsType::kString})) {
+      pool.push_back(id->name);
+    }
+  }
+  if (pool.empty() || r.Chance(kStringReprOpsReuseChance())) {
+    emit_let_string(DynamicString(ctx, cg));
+  }
+  if (r.Chance(kStringReprOpsReuseChance())) {
+    if (Identifier* id = VariableOfTypes(ctx, {JsType::kString})) {
+      if (std::find(pool.begin(), pool.end(), id->name) == pool.end()) {
+        pool.push_back(id->name);
+      }
+    }
+  }
+
+  std::string_view holder;
+  auto ensure_holder = [&]() -> std::string_view {
+    if (!holder.empty()) {
+      return holder;
+    }
+    std::vector<std::string_view> objects;
+    for (const Variable& v : ctx.visible) {
+      if (!v.is_namespace && v.name != "arguments" &&
+          v.type == JsType::kObject) {
+        objects.push_back(v.name);
+      }
+    }
+    if (!objects.empty() && r.Chance(kStringReprOpsReuseChance())) {
+      holder = r.Pick(objects);
+    } else {
+      holder = emit_let(mk::Object(t, {}), JsType::kObject, "o");
+    }
+    return holder;
+  };
+
+  auto pick_other = [&]() -> Expression* {
+    if (r.Coin()) {
+      return mk::Id(t, r.Pick(pool));
+    }
+    return r.Coin() ? LongString(ctx) : cg.String();
+  };
+
+  const int min_ops = kStringReprOpsMinOps.AsInt();
+  const int max_ops = std::max(min_ops, kStringReprOpsMaxOps.AsInt());
+  const int ops = static_cast<int>(r.Range(min_ops, max_ops));
+  for (int i = 0; i < ops; ++i) {
+    const std::string_view s = r.Pick(pool);
+    const double offset =
+        static_cast<double>(r.Range(1, kSpecialValueSliceMaxOffset.AsInt()));
+    switch (r.Index(6)) {
+      case 0: {
+        // Concatenation and cons string construction.
+        if (!ctx.natives || r.Coin()) {
+          Expression* rhs = pick_other();
+          emit_let_string(mk::Binary(t, BinaryOp::kAdd, mk::Id(t, s), rhs));
+        } else {
+          Expression* rhs =
+              r.Coin() ? LongString(ctx) : mk::Id(t, r.Pick(pool));
+          emit_native_string(
+              mk::Native(t, "ConstructConsString", {mk::Id(t, s), rhs}), s);
+        }
+        break;
+      }
+      case 1: {
+        // Slicing and sliced string construction.
+        if (!ctx.natives || r.Coin()) {
+          emit_guarded_string(
+              mk::CallMethod(t, mk::Id(t, s), "slice", {mk::Num(t, offset)}),
+              s);
+        } else {
+          emit_native_string(mk::Native(t, "ConstructSlicedString",
+                                        {mk::Id(t, s), mk::Num(t, offset)}),
+                             s);
+        }
+        break;
+      }
+      case 2: {
+        // Externalization helpers from `--expose-externalize-string`.
+        switch (r.Index(5)) {
+          case 0:
+            emit_guarded_string(
+                mk::Call(t, mk::Id(t, "createExternalizableString"),
+                         {mk::Id(t, s)}),
+                s);
+            break;
+          case 1:
+            emit_guarded_string(
+                mk::Call(t, mk::Id(t, "createExternalizableTwoByteString"),
+                         {mk::Id(t, s)}),
+                s);
+            break;
+          case 2:
+            emit_guarded_string(
+                mk::Call(t, mk::Id(t, "createUncachedExternalString"),
+                         {mk::Id(t, s)}),
+                s);
+            break;
+          case 3:
+            emit_try_stmt(
+                mk::Call(t, mk::Id(t, "externalizeString"), {mk::Id(t, s)}));
+            break;
+          default:
+            emit_guarded(
+                mk::Call(t, mk::Id(t, "isOneByteString"), {mk::Id(t, s)}),
+                JsType::kBoolean, "b");
+            break;
+        }
+        break;
+      }
+      case 3: {
+        // Internalization, thin strings, and property key lookup.
+        const size_t choice = r.Index(ctx.natives ? 5 : 3);
+        if (choice == 0) {
+          const std::string_view o = ensure_holder();
+          Expression* val = PrimitiveValue(ctx, cg);
+          emit_try_stmt(
+              mk::Assign(t, mk::Index(t, mk::Id(t, o), mk::Id(t, s)), val));
+        } else if (choice == 1) {
+          const std::string_view o = ensure_holder();
+          emit_guarded(mk::Index(t, mk::Id(t, o), mk::Id(t, s)),
+                       JsType::kUnknown, "v");
+        } else if (choice == 2) {
+          if (r.Coin()) {
+            const std::string_view o = ensure_holder();
+            emit_guarded(
+                mk::Binary(t, BinaryOp::kIn, mk::Id(t, s), mk::Id(t, o)),
+                JsType::kBoolean, "b");
+          } else {
+            emit_guarded(
+                mk::CallMethod(t, mk::Id(t, "Symbol"), "for", {mk::Id(t, s)}),
+                JsType::kSymbol, "sym");
+          }
+        } else if (choice == 3) {
+          emit_native_string(
+              mk::Native(t, "ConstructInternalizedString", {mk::Id(t, s)}), s);
+        } else {
+          emit_native_string(
+              mk::Native(t, "ConstructThinString", {mk::Id(t, s)}), s);
+        }
+        break;
+      }
+      case 4: {
+        // Consumers that compile, hash, or serialize strings.
+        switch (r.Index(4)) {
+          case 0:
+            emit_guarded(mk::New(t, mk::Id(t, "RegExp"), {mk::Id(t, s)}),
+                         JsType::kRegExp, "re");
+            break;
+          case 1:
+            emit_try_stmt(
+                mk::Call(t, mk::Seq(t, {mk::Num(t, 0), mk::Id(t, "eval")}),
+                         {mk::Id(t, s)}));
+            break;
+          case 2:
+            if (r.Coin()) {
+              emit_guarded(
+                  mk::New(t, mk::Id(t, "Set"), {mk::Array(t, {mk::Id(t, s)})}),
+                  JsType::kSet, "set");
+            } else {
+              emit_guarded(
+                  mk::New(t, mk::Id(t, "Map"),
+                          {mk::Array(t, {mk::Array(t, {mk::Id(t, s),
+                                                       mk::Num(t, 1)})})}),
+                  JsType::kMap, "map");
+            }
+            break;
+          default:
+            emit_guarded(mk::CallMethod(t, mk::Id(t, "JSON"), "stringify",
+                                        {mk::Id(t, s)}),
+                         JsType::kString, "s");
+            break;
+        }
+        break;
+      }
+      default: {
+        // Normalization, character reads, and comparison.
+        switch (r.Index(4)) {
+          case 0: {
+            const std::string_view form =
+                r.Pick({"NFC", "NFD", "NFKC", "NFKD"});
+            emit_guarded_string(mk::CallMethod(t, mk::Id(t, s), "normalize",
+                                               {mk::Str(t, form)}),
+                                s);
+            break;
+          }
+          case 1: {
+            Expression* rhs = pick_other();
+            emit_guarded(mk::CallMethod(t, mk::Id(t, s), "indexOf", {rhs}),
+                         JsType::kNumber, "n");
+            break;
+          }
+          case 2:
+            emit_guarded(mk::CallMethod(t, mk::Id(t, s), "charCodeAt",
+                                        {mk::Num(t, offset)}),
+                         JsType::kNumber, "n");
+            break;
+          default: {
+            Expression* rhs = pick_other();
+            emit_let(mk::Binary(t, BinaryOp::kStrictEq, mk::Id(t, s), rhs),
+                     JsType::kBoolean, "b");
+            break;
+          }
+        }
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+// --- StringCodecSearch ------------------------------------------------------
+
+REDLINE_TUNABLE(kStringCodecSearchLongRepeatMin,
+                "generators.StringCodecSearch.long_repeat_min", 256, 16, 4096,
+                "fewest chunk repeats for long string search inputs");
+REDLINE_TUNABLE(kStringCodecSearchLongRepeatMax,
+                "generators.StringCodecSearch.long_repeat_max", 4096, 32, 32768,
+                "most chunk repeats for long string search inputs");
+REDLINE_TUNABLE(kStringCodecSearchFromCharCodeMax,
+                "generators.StringCodecSearch.from_char_code_max", 24, 2, 256,
+                "most code units in String.fromCharCode sweeps");
+REDLINE_TUNABLE(kStringCodecSearchBase64MinChunks,
+                "generators.StringCodecSearch.base64_min_chunks", 1040, 16,
+                4096, "fewest 4-char chunks in streaming Base64 inputs");
+REDLINE_TUNABLE(kStringCodecSearchBase64MaxChunks,
+                "generators.StringCodecSearch.base64_max_chunks", 1536, 32,
+                8192, "most 4-char chunks in streaming Base64 inputs");
+REDLINE_TUNABLE(kStringCodecSearchTwoByteChance,
+                "generators.StringCodecSearch.two_byte_chance", 0.5, 0, 1,
+                "probability to use two-byte UTF-16 characters");
+REDLINE_TUNABLE(kStringCodecSearchOverflowRepeatChance,
+                "generators.StringCodecSearch.overflow_repeat_chance", 0.1, 0,
+                1, "probability to call a guarded overflowing repeat");
+REDLINE_TUNABLE(kStringCodecSearchBase64SmallDstBytes,
+                "generators.StringCodecSearch.base64_small_dst_bytes", 96, 16,
+                180, "small destination byte length for setFromBase64");
+REDLINE_TUNABLE(kStringCodecSearchExternalizeChance,
+                "generators.StringCodecSearch.externalize_chance", 0.5, 0, 1,
+                "probability to trim an externalized two-byte string");
+
+// Exercises long one-byte and two-byte string search, trim and replaceAll,
+// `String.fromCharCode` sweeps, streaming Base64 decoding, and two-byte RegExp
+// literals and replacement templates.
+bool GenStringCodecSearch(GenContext& ctx, CodeGen& cg, Statements* out) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  auto push_all = [&](const Statements& stmts) {
+    out->insert(out->end(), stmts.begin(), stmts.end());
+  };
+  auto emit_guarded = [&](Expression* expr, JsType type,
+                          std::string_view prefix) -> std::string_view {
+    push_all(cg.DeclareGuarded(expr, type, prefix));
+    return LastDeclared(ctx);
+  };
+  auto emit_try = [&](Expression* expr) {
+    Push(out, mk::Try(t, {cg.Stmt(expr)}, ctx.builder.FreshName("e"), {}));
+  };
+
+  const bool two_byte = r.Chance(kStringCodecSearchTwoByteChance());
+  switch (r.Index(4)) {
+    case 0: {
+      // Long 1-byte or 2-byte strings with >= 7-char suffix-overlapping
+      // needles for Boyer-Moore search, trim, and SlicedString atom RegExp.
+      const int min_rep = kStringCodecSearchLongRepeatMin.AsInt();
+      const int max_rep =
+          std::max(min_rep, kStringCodecSearchLongRepeatMax.AsInt());
+      const int rep = static_cast<int>(r.Range(min_rep, max_rep));
+      std::string_view chunk;
+      std::string_view needle;
+      std::string_view atom;
+      if (two_byte && r.Coin()) {
+        if (r.Coin()) {
+          chunk =
+              "ab\xE2\x82\xAC"
+              "d";
+          needle =
+              "Xab\xE2\x82\xAC"
+              "dab\xE2\x82\xAC"
+              "d";
+          atom =
+              "\xE2\x82\xAC"
+              "d";
+        } else {
+          chunk = "\xE2\x98\x83xyz";
+          needle = "Q\xE2\x98\x83xyz\xE2\x98\x83xyz";
+          atom = "\xE2\x98\x83x";
+        }
+      } else {
+        // Pairing a one-byte needle with a two-byte-padded subject exercises
+        // cross-width Boyer-Moore search.
+        if (r.Coin()) {
+          chunk = "abcd";
+          needle = "Xabcdabcd";
+          atom = "ab";
+        } else {
+          chunk = "xyzw";
+          needle = "Qxyzwxyzw";
+          atom = "xy";
+        }
+      }
+      const std::string_view pad = two_byte ? " \t\xEF\xBB\xBF" : " \t\n ";
+      Expression* repeated =
+          mk::CallMethod(t, mk::Str(t, chunk), "repeat",
+                         {mk::Num(t, static_cast<double>(rep))});
+      Expression* long_expr = mk::Binary(
+          t, BinaryOp::kAdd,
+          mk::Binary(t, BinaryOp::kAdd, mk::Str(t, pad), repeated),
+          mk::Binary(t, BinaryOp::kAdd, mk::Str(t, needle), mk::Str(t, pad)));
+      const std::string_view s = emit_guarded(long_expr, JsType::kString, "ls");
+
+      const std::string_view trim_op = r.Pick({"trim", "trimStart", "trimEnd"});
+      emit_guarded(mk::CallMethod(t, mk::Id(t, s), trim_op, {}),
+                   JsType::kString, "ts");
+      const std::string_view search_op =
+          r.Pick({"indexOf", "lastIndexOf", "includes"});
+      emit_guarded(
+          mk::CallMethod(t, mk::Id(t, s), search_op, {mk::Str(t, needle)}),
+          search_op == "includes" ? JsType::kBoolean : JsType::kNumber, "idx");
+
+      if (r.Coin()) {
+        const std::string_view repl = two_byte ? "\xE2\x82\xAC!" : "Z";
+        emit_guarded(mk::CallMethod(t, mk::Id(t, s), "replaceAll",
+                                    {mk::Str(t, needle), mk::Str(t, repl)}),
+                     JsType::kString, "rs");
+      } else {
+        const std::string_view re =
+            emit_guarded(mk::New(t, mk::Id(t, "RegExp"),
+                                 {mk::Str(t, atom), mk::Str(t, "g")}),
+                         JsType::kRegExp, "re");
+        // Growing substring slices exercise the SlicedString global-atom cache.
+        const double slice1 = static_cast<double>(rep);
+        const double slice2 = static_cast<double>(rep * 2);
+        emit_guarded(
+            mk::CallMethod(t,
+                           mk::CallMethod(t, mk::Id(t, s), "substring",
+                                          {mk::Num(t, 0), mk::Num(t, slice1)}),
+                           "match", {mk::Id(t, re)}),
+            JsType::kUnknown, "m");
+        emit_guarded(
+            mk::CallMethod(t,
+                           mk::CallMethod(t, mk::Id(t, s), "substring",
+                                          {mk::Num(t, 0), mk::Num(t, slice2)}),
+                           "match", {mk::Id(t, re)}),
+            JsType::kUnknown, "m");
+      }
+      if (r.Chance(kStringCodecSearchOverflowRepeatChance())) {
+        emit_try(mk::CallMethod(t, mk::Id(t, s), "repeat",
+                                {mk::Num(t, 268435456.0)}));
+      }
+      break;
+    }
+    case 1: {
+      // `String.fromCharCode` and `String.fromCodePoint` sweeps.
+      const int max_codes = kStringCodecSearchFromCharCodeMax.AsInt();
+      const int count = static_cast<int>(r.Range(2, max_codes));
+      const bool code_point = r.Coin();
+      std::vector<Expression*> args;
+      args.reserve(static_cast<size_t>(count));
+      static constexpr int kSpecialUnits[] = {
+          0x09,   0x0A,   0x20,   0x41,   0x7A,   0xA0,   0xE9,  0x0100,
+          0x2028, 0x20AC, 0x2603, 0xD800, 0xDC00, 0xFEFF, 0xFFFD};
+      for (int i = 0; i < count; ++i) {
+        int code = 0;
+        if (i == 0 || i == count - 1) {
+          code = r.Coin() ? 0x20 : 0xFEFF;
+        } else if (code_point && two_byte && r.Index(4) == 0) {
+          code = static_cast<int>(r.Range(0x10000, 0x1F64F));
+        } else if (two_byte && r.Coin()) {
+          code = kSpecialUnits[r.Index(sizeof(kSpecialUnits) /
+                                       sizeof(kSpecialUnits[0]))];
+        } else {
+          code = static_cast<int>(r.Range(0x20, 0xFF));
+        }
+        if (code_point && code >= 0xD800 && code <= 0xDFFF) {
+          code = 0x20AC;
+        }
+        args.push_back(mk::Num(t, static_cast<double>(code)));
+      }
+      const std::string_view s = emit_guarded(
+          mk::CallMethod(t, mk::Id(t, "String"),
+                         code_point ? "fromCodePoint" : "fromCharCode",
+                         std::move(args)),
+          JsType::kString, "cs");
+      emit_guarded(mk::CallMethod(t, mk::Id(t, s),
+                                  r.Pick({"trim", "trimStart", "trimEnd"}), {}),
+                   JsType::kString, "ts");
+      emit_guarded(
+          mk::CallMethod(
+              t, mk::Id(t, s), "replaceAll",
+              {mk::Str(t, " "), mk::Str(t, two_byte ? "\xE2\x82\xAC" : "_")}),
+          JsType::kString, "rs");
+      if (two_byte && r.Chance(kStringCodecSearchExternalizeChance())) {
+        Expression* ext_guard = mk::Logical(
+            t, LogicalOp::kAnd,
+            mk::Binary(
+                t, BinaryOp::kStrictEq,
+                mk::Unary(t, UnaryOp::kTypeof,
+                          mk::Id(t, "createExternalizableTwoByteString")),
+                mk::Str(t, "function")),
+            mk::Binary(
+                t, BinaryOp::kStrictEq,
+                mk::Unary(t, UnaryOp::kTypeof, mk::Id(t, "externalizeString")),
+                mk::Str(t, "function")));
+        const std::string_view es = ctx.builder.FreshName("es");
+        Statements ext_body = {
+            mk::Let(t, es,
+                    mk::Call(t, mk::Id(t, "createExternalizableTwoByteString"),
+                             {mk::Id(t, s)})),
+            cg.Stmt(
+                mk::Call(t, mk::Id(t, "externalizeString"), {mk::Id(t, es)})),
+            cg.Stmt(mk::CallMethod(t, mk::Id(t, es), "trim", {})),
+            cg.Stmt(mk::CallMethod(t, mk::Id(t, es), "trimStart", {})),
+            cg.Stmt(mk::CallMethod(t, mk::Id(t, es), "trimEnd", {})),
+        };
+        Push(out,
+             mk::If(t, ext_guard,
+                    mk::Block(t, {mk::Try(t, std::move(ext_body),
+                                          ctx.builder.FreshName("e"), {})})));
+      }
+      break;
+    }
+    case 2: {
+      // Streaming Base64 inputs (> 4 KB) for `Uint8Array.fromBase64` and
+      // `setFromBase64`, across one-byte and two-byte encodings.
+      const int min_c = kStringCodecSearchBase64MinChunks.AsInt();
+      const int max_c =
+          std::max(min_c, kStringCodecSearchBase64MaxChunks.AsInt());
+      const int chunks = static_cast<int>(r.Range(min_c, max_c));
+      const bool url = r.Coin();
+      const std::string_view alpha = url ? "base64url" : "base64";
+      const std::string_view lch =
+          r.Pick({"loose", "strict", "stop-before-partial"});
+      const std::string_view chunk = url ? r.Pick({"ABCD", "_-09", "ab 12"})
+                                         : r.Pick({"ABCD", "+/09", "AB CD"});
+      const std::string_view tail =
+          url ? r.Pick({"", "AA", "AAA", " \nABCD"})
+              : r.Pick({"", "AA==", "AAA=", " \nABCD"});
+      Expression* b64_expr =
+          mk::Binary(t, BinaryOp::kAdd,
+                     mk::CallMethod(t, mk::Str(t, chunk), "repeat",
+                                    {mk::Num(t, static_cast<double>(chunks))}),
+                     mk::Str(t, tail));
+      if (two_byte) {
+        // Slicing off a leading two-byte code unit keeps a two-byte string.
+        b64_expr = mk::CallMethod(
+            t,
+            mk::Binary(t, BinaryOp::kAdd, mk::Str(t, "\xE2\x82\xAC"), b64_expr),
+            "slice", {mk::Num(t, 1)});
+      }
+      const std::string_view b64 =
+          emit_guarded(b64_expr, JsType::kString, "b64");
+      Expression* opts =
+          mk::Object(t, {mk::Prop(t, "alphabet", mk::Str(t, alpha)),
+                         mk::Prop(t, "lastChunkHandling", mk::Str(t, lch))});
+      const std::string_view u8 =
+          emit_guarded(mk::CallMethod(t, mk::Id(t, "Uint8Array"), "fromBase64",
+                                      {mk::Id(t, b64), opts}),
+                       JsType::kTypedArray, "u8");
+      if (r.Coin()) {
+        const double dst_len =
+            r.Coin() ? static_cast<double>(
+                           kStringCodecSearchBase64SmallDstBytes.AsInt())
+                     : static_cast<double>(chunks * 3);
+        const std::string_view dst = emit_guarded(
+            mk::New(t, mk::Id(t, "Uint8Array"), {mk::Num(t, dst_len)}),
+            JsType::kTypedArray, "dst");
+        emit_guarded(
+            mk::CallMethod(
+                t, mk::Id(t, dst), "setFromBase64",
+                {mk::Id(t, b64),
+                 mk::Object(
+                     t, {mk::Prop(t, "alphabet", mk::Str(t, alpha)),
+                         mk::Prop(t, "lastChunkHandling", mk::Str(t, lch))})}),
+            JsType::kObject, "res");
+      } else {
+        emit_guarded(
+            mk::CallMethod(
+                t, mk::Id(t, u8), "toBase64",
+                {mk::Object(t, {mk::Prop(t, "alphabet", mk::Str(t, alpha))})}),
+            JsType::kString, "enc");
+      }
+      break;
+    }
+    default: {
+      // Two-byte RegExp literals (`VerifyRegExpSyntax<uint16_t>`), two-byte
+      // replacement templates (`ParseReplacementPattern<uint16_t>`), and
+      // `Symbol.replace` on strings.
+      const std::string_view pat =
+          two_byte ? r.Pick({"(?<k>\xE2\x82\xAC+)(\\w*)",
+                             "[\xE2\x82\xAC-\xE2\x98\x83]+",
+                             "(?<k>\\w)\xE2\x98\x83"})
+                   : r.Pick({"(?<k>a+)(\\w*)", "[a-z]+", "(?<k>ab)"});
+      const std::string_view flags = r.Pick({"g", "gu", "gi", "gy", "gv"});
+      const std::string_view subj_lit = two_byte ? "a\xE2\x82\xAC"
+                                                   "b\xE2\x98\x83"
+                                                   "a\xE2\x82\xAC"
+                                                   "c"
+                                                 : "aaabbbabcc";
+      const std::string_view repl_lit =
+          two_byte ? r.Pick({"\xE2\x82\xAC$&-$1-$<k>", "\xE2\x98\x83$$$`$'",
+                             "\xE2\x82\xAC$<k>$2"})
+                   : r.Pick({"$&-$1-$<k>", "$$$`$'"});
+      Expression* re_expr =
+          r.Coin() ? static_cast<Expression*>(mk::RegExp(t, pat, flags))
+                   : static_cast<Expression*>(
+                         mk::New(t, mk::Id(t, "RegExp"),
+                                 {mk::Str(t, pat), mk::Str(t, flags)}));
+      const std::string_view re = emit_guarded(re_expr, JsType::kRegExp, "re");
+      const std::string_view subj =
+          emit_guarded(mk::Str(t, subj_lit), JsType::kString, "s");
+      emit_guarded(mk::CallMethod(t, mk::Id(t, subj), "replace",
+                                  {mk::Id(t, re), mk::Str(t, repl_lit)}),
+                   JsType::kString, "r");
+      if (r.Coin()) {
+        emit_guarded(mk::CallMethod(t, mk::Id(t, subj), "replaceAll",
+                                    {mk::Id(t, re), mk::Str(t, repl_lit)}),
+                     JsType::kString, "r");
+      } else {
+        // Custom `[Symbol.replace]` object called via
+        // `String.prototype.replace`.
+        std::string_view p0 = ctx.builder.FreshName("a");
+        std::string_view p1 = ctx.builder.FreshName("b");
+        FunctionExpression* hook = mk::Function(
+            t, "", {p0, p1},
+            {mk::Return(t, mk::Binary(t, BinaryOp::kAdd, mk::Id(t, p1),
+                                      mk::Id(t, p0)))});
+        Expression* replacer =
+            mk::Object(t, {SymbolHookProperty(cg, "replace", hook)});
+        emit_guarded(mk::CallMethod(t, mk::Id(t, subj), "replace",
+                                    {replacer, mk::Str(t, repl_lit)}),
+                     JsType::kString, "r");
+      }
+      break;
+    }
+  }
+  return true;
+}
 
 // --- ResizableBuffer --------------------------------------------------------
 
@@ -1335,7 +2071,7 @@ bool GenResizableBuffer(GenContext& ctx, CodeGen& cg, Statements* out) {
   } else {
     const BufferPlan plan = RandomBufferPlan(ctx);
     Expression* init = NewResizableBuffer(t, plan);
-    Push(out, cg.Declare(init, Builder::GuessType(init),
+    Push(out, cg.Declare(init, ctx.builder.GuessExpressionType(init),
                          plan.shared ? "gsab" : "rab"));
     buffer.name = LastDeclared(ctx);
     buffer.shared = plan.shared;
@@ -1358,7 +2094,7 @@ bool GenResizableBuffer(GenContext& ctx, CodeGen& cg, Statements* out) {
       init = mk::New(t, mk::Id(t, view.kind ? view.kind->name : "DataView"),
                      {mk::Id(t, buffer.name)});
     }
-    Push(out, cg.Declare(init, Builder::GuessType(init),
+    Push(out, cg.Declare(init, ctx.builder.GuessExpressionType(init),
                          view.kind != nullptr ? "ta" : "dv"));
     view.name = LastDeclared(ctx);
     views.push_back(view);
@@ -1393,6 +2129,550 @@ bool GenResizableBuffer(GenContext& ctx, CodeGen& cg, Statements* out) {
   return true;
 }
 
+// --- OptimizedViewOps -------------------------------------------------------
+
+REDLINE_TUNABLE(kOptimizedViewOpsWarmupIters,
+                "generators.OptimizedViewOps.warmup_iters", 3, 1, 32,
+                "warmup iterations before optimizing the helper function");
+REDLINE_TUNABLE(kOptimizedViewOpsOsrIters,
+                "generators.OptimizedViewOps.osr_iters", 32, 4, 512,
+                "loop iterations when triggering OSR in OptimizedViewOps");
+REDLINE_TUNABLE(kOptimizedViewOpsOsrChance,
+                "generators.OptimizedViewOps.osr_chance", 0.35, 0, 1,
+                "probability to trigger %OptimizeOsr instead of next-call "
+                "optimization");
+REDLINE_TUNABLE(kOptimizedViewOpsBadOffsetChance,
+                "generators.OptimizedViewOps.bad_offset_chance", 0.35, 0, 1,
+                "probability to omit the DataView offset or pass a non-number");
+REDLINE_TUNABLE(kOptimizedViewOpsMaxByteLengthGetterChance,
+                "generators.OptimizedViewOps.max_byte_length_getter_chance",
+                0.4, 0, 1,
+                "probability to pass a maxByteLength getter in buffer options");
+REDLINE_TUNABLE(kOptimizedViewOpsWaitTimeoutMax,
+                "generators.OptimizedViewOps.wait_timeout_max", 3, 0, 20,
+                "largest timeout in milliseconds for Atomics.waitAsync");
+REDLINE_TUNABLE(kOptimizedViewOpsWaitBigIntChance,
+                "generators.OptimizedViewOps.wait_bigint_chance", 0.6, 0, 1,
+                "probability to use BigInt64Array in Atomics.waitAsync");
+REDLINE_TUNABLE(kOptimizedViewOpsLoopPhiChance,
+                "generators.OptimizedViewOps.loop_phi_chance", 0.5, 0, 1,
+                "probability to use a loop-carried builtin callee in "
+                "OptimizedViewOps");
+REDLINE_TUNABLE(kOptimizedViewOpsLoopPhiIters,
+                "generators.OptimizedViewOps.loop_phi_iters", 4, 2, 16,
+                "loop iterations for loop-carried builtin reduction helpers");
+
+// Builds `{maxByteLength: m}` or `{get maxByteLength() { ... return m; }}`.
+Expression* BufferOptions(GenContext& ctx, double max_len) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  if (!r.Chance(kOptimizedViewOpsMaxByteLengthGetterChance())) {
+    return mk::Object(t, {mk::Prop(t, "maxByteLength", mk::Num(t, max_len))});
+  }
+  Statements body;
+  if (r.Coin()) {
+    std::string_view tmp = ctx.builder.FreshName("g");
+    body.push_back(mk::Let(t, tmp, mk::Num(t, max_len)));
+    body.push_back(mk::Return(t, mk::Id(t, tmp)));
+  } else {
+    body.push_back(mk::Return(t, mk::Num(t, max_len)));
+  }
+  Property* getter =
+      mk::Accessor(t, "maxByteLength", mk::Function(t, "", {}, std::move(body)),
+                   /*getter=*/true);
+  return mk::Object(t, {getter});
+}
+
+// Exercises fixed/RAB/GSAB `DataView` accesses and builtin reductions inside
+// optimized functions, RAB/GSAB `Symbol.species` aliasing, `TypedArray`
+// subclass `.from`, and `Atomics.waitAsync` on `BigInt64Array` and
+// `Int32Array`.
+bool GenOptimizedViewOps(GenContext& ctx, CodeGen& cg, Statements* out) {
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  auto push_all = [&](const Statements& stmts) {
+    out->insert(out->end(), stmts.begin(), stmts.end());
+  };
+  auto emit_guarded = [&](Expression* expr, JsType type,
+                          std::string_view prefix) -> std::string_view {
+    push_all(cg.DeclareGuarded(expr, type, prefix));
+    return LastDeclared(ctx);
+  };
+  auto emit_try = [&](Expression* expr) {
+    Push(out, mk::Try(t, {cg.Stmt(expr)}, ctx.builder.FreshName("e"), {}));
+  };
+  auto pick_rab_kind = [&]() -> const TypedArrayKind& {
+    const bool has_f16 = ctx.env.Global("Float16Array") != nullptr;
+    static constexpr TypedArrayKind kRabKinds[] = {
+        {"Uint8Array", 1, false},   {"Uint8ClampedArray", 1, false},
+        {"Int32Array", 4, false},   {"Float64Array", 8, false},
+        {"BigInt64Array", 8, true}, {"Float16Array", 2, false},
+    };
+    const size_t limit = has_f16 ? 6 : 5;
+    return kRabKinds[r.Index(limit)];
+  };
+  auto pick_num_kind = [&]() -> const TypedArrayKind& {
+    const bool has_f16 = ctx.env.Global("Float16Array") != nullptr;
+    static constexpr TypedArrayKind kNumKinds[] = {
+        {"Uint8Array", 1, false},   {"Uint8ClampedArray", 1, false},
+        {"Int32Array", 4, false},   {"Float64Array", 8, false},
+        {"Float16Array", 2, false},
+    };
+    const size_t limit = has_f16 ? 5 : 4;
+    return kNumKinds[r.Index(limit)];
+  };
+
+  switch (r.Index(4)) {
+    case 0: {
+      // Fixed, RAB, and GSAB `DataView` inside an optimized, OSR, or
+      // loop-peeled helper function, including missing or non-number offsets.
+      const std::string_view ab =
+          emit_guarded(mk::New(t, mk::Id(t, "ArrayBuffer"), {mk::Num(t, 32)}),
+                       JsType::kArrayBuffer, "ab");
+      const std::string_view rab =
+          emit_guarded(mk::New(t, mk::Id(t, "ArrayBuffer"),
+                               {mk::Num(t, 16), BufferOptions(ctx, 64)}),
+                       JsType::kArrayBuffer, "rab");
+      const std::string_view gsab =
+          emit_guarded(mk::New(t, mk::Id(t, "SharedArrayBuffer"),
+                               {mk::Num(t, 16), BufferOptions(ctx, 64)}),
+                       JsType::kArrayBuffer, "gsab");
+      const std::string_view dv0 =
+          emit_guarded(mk::New(t, mk::Id(t, "DataView"), {mk::Id(t, ab)}),
+                       JsType::kObject, "dv");
+      const std::string_view dv1 = emit_guarded(
+          r.Coin() ? mk::New(t, mk::Id(t, "DataView"), {mk::Id(t, rab)})
+                   : mk::New(t, mk::Id(t, "DataView"),
+                             {mk::Id(t, rab), mk::Num(t, 4), mk::Num(t, 8)}),
+          JsType::kObject, "dv");
+      const std::string_view dv2 = emit_guarded(
+          r.Coin() ? mk::New(t, mk::Id(t, "DataView"), {mk::Id(t, gsab)})
+                   : mk::New(t, mk::Id(t, "DataView"),
+                             {mk::Id(t, gsab), mk::Num(t, 0), mk::Num(t, 16)}),
+          JsType::kObject, "dv");
+
+      const DataViewType& dtype = kDataViewTypes[r.Index(
+          sizeof(kDataViewTypes) / sizeof(kDataViewTypes[0]))];
+      const bool use_loop_phi = r.Chance(kOptimizedViewOpsLoopPhiChance());
+      const bool omit_offset =
+          !use_loop_phi && r.Chance(kOptimizedViewOpsBadOffsetChance());
+      const bool is_set = !omit_offset && r.Coin();
+      const bool use_osr = !use_loop_phi && ctx.natives &&
+                           r.Chance(kOptimizedViewOpsOsrChance());
+      const std::string method =
+          std::string(is_set ? "set" : "get") + dtype.name;
+
+      const std::string_view fn = ctx.builder.FreshName("dvf");
+      const std::string_view p_dv = ctx.builder.FreshName("v");
+      const std::string_view p_off = ctx.builder.FreshName("o");
+      const std::string_view p_val = ctx.builder.FreshName("x");
+
+      Statements f_body;
+      if (use_loop_phi) {
+        // Loop-carried callee exercises optimizer builtin reduction after
+        // loop peeling.
+        const std::string_view cal = ctx.builder.FreshName("cal");
+        const std::string_view acc = ctx.builder.FreshName("acc");
+        const std::string_view idx = ctx.builder.FreshName("i");
+        const int iters = kOptimizedViewOpsLoopPhiIters.AsInt();
+        auto make_dv_proto_method = [&]() {
+          return mk::Member(
+              t, mk::Member(t, mk::Id(t, "DataView"), "prototype"), method);
+        };
+        f_body.push_back(mk::Let(t, cal, make_dv_proto_method()));
+        f_body.push_back(mk::Let(t, acc, mk::Num(t, 0)));
+        std::vector<Expression*> c_args = {mk::Id(t, p_dv), mk::Id(t, p_off)};
+        if (is_set) {
+          c_args.push_back(mk::Id(t, p_val));
+        }
+        c_args.push_back(mk::Bool(t, r.Coin()));
+        Statements loop_body = {
+            cg.Stmt(mk::Assign(
+                t, mk::Id(t, acc),
+                mk::CallMethod(t, mk::Id(t, cal), "call", std::move(c_args)))),
+            mk::If(t,
+                   mk::Binary(t, BinaryOp::kStrictEq, mk::Id(t, idx),
+                              mk::Num(t, 1)),
+                   mk::Block(t, {cg.Stmt(mk::Assign(t, mk::Id(t, cal),
+                                                    make_dv_proto_method()))})),
+        };
+        f_body.push_back(mk::CountedLoop(t, idx,
+                                         mk::Num(t, static_cast<double>(iters)),
+                                         mk::Block(t, std::move(loop_body))));
+        f_body.push_back(mk::Return(t, mk::Id(t, acc)));
+      } else {
+        std::vector<Expression*> call_args;
+        if (!omit_offset) {
+          call_args.push_back(mk::Id(t, p_off));
+          if (is_set) {
+            call_args.push_back(mk::Id(t, p_val));
+          }
+          if (r.Coin()) {
+            call_args.push_back(mk::Bool(t, r.Coin()));
+          }
+        }
+        Expression* op_call =
+            mk::CallMethod(t, mk::Id(t, p_dv), method, std::move(call_args));
+        if (use_osr) {
+          const std::string_view acc = ctx.builder.FreshName("acc");
+          const std::string_view idx = ctx.builder.FreshName("i");
+          const int iters = kOptimizedViewOpsOsrIters.AsInt();
+          f_body.push_back(mk::Let(t, acc, mk::Undefined(t)));
+          Statements loop_body = {
+              mk::If(t,
+                     mk::Binary(t, BinaryOp::kStrictEq, mk::Id(t, idx),
+                                mk::Num(t, static_cast<double>(iters / 2))),
+                     mk::Block(t, {cg.Stmt(mk::Native(t, "OptimizeOsr", {}))})),
+              cg.Stmt(mk::Assign(t, mk::Id(t, acc), op_call)),
+          };
+          f_body.push_back(
+              mk::CountedLoop(t, idx, mk::Num(t, static_cast<double>(iters)),
+                              mk::Block(t, std::move(loop_body))));
+          f_body.push_back(mk::Return(t, mk::Id(t, acc)));
+        } else {
+          f_body.push_back(mk::Return(t, op_call));
+        }
+      }
+      Push(out,
+           mk::FunctionDecl(t, fn, {p_dv, p_off, p_val}, std::move(f_body)));
+      ctx.Declare(fn, JsType::kFunction);
+
+      auto make_offset = [&](bool allow_bad) -> Expression* {
+        if (allow_bad && r.Chance(kOptimizedViewOpsBadOffsetChance())) {
+          switch (r.Index(3)) {
+            case 0:
+              return mk::Undefined(t);
+            case 1:
+              return mk::Str(t, "0");
+            default:
+              return mk::Object(
+                  t,
+                  {mk::Method(t, "valueOf",
+                              mk::Function(t, "", {},
+                                           {mk::Return(t, mk::Num(t, 0))}))});
+          }
+        }
+        return mk::Num(t, static_cast<double>(r.Pick({0, 1, 4, 8})));
+      };
+      auto make_val = [&]() -> Expression* {
+        if (dtype.bigint) {
+          return r.Coin() ? static_cast<Expression*>(mk::BigInt(t, "1"))
+                          : static_cast<Expression*>(mk::Unary(
+                                t, UnaryOp::kMinus, mk::BigInt(t, "1")));
+        }
+        return cg.Number();
+      };
+      auto call_views = [&](bool allow_bad, bool monomorphic_fixed) {
+        if (monomorphic_fixed) {
+          emit_try(
+              mk::Call(t, mk::Id(t, fn),
+                       {mk::Id(t, dv0), make_offset(allow_bad), make_val()}));
+          return;
+        }
+        for (std::string_view dv : {dv0, dv1, dv2}) {
+          emit_try(
+              mk::Call(t, mk::Id(t, fn),
+                       {mk::Id(t, dv), make_offset(allow_bad), make_val()}));
+        }
+      };
+
+      if (ctx.natives) {
+        Push(out, cg.Stmt(mk::Native(t, "PrepareFunctionForOptimization",
+                                     {mk::Id(t, fn)})));
+      }
+      const int warmups = kOptimizedViewOpsWarmupIters.AsInt();
+      for (int i = 0; i < warmups; ++i) {
+        call_views(false, use_loop_phi);
+      }
+      if (ctx.natives && !use_osr) {
+        Push(out, cg.Stmt(mk::Native(t, "OptimizeFunctionOnNextCall",
+                                     {mk::Id(t, fn)})));
+      }
+      call_views(true, use_loop_phi);
+      emit_try(mk::CallMethod(t, mk::Id(t, rab), "resize",
+                              {mk::Num(t, r.Coin() ? 8.0 : 48.0)}));
+      emit_try(mk::CallMethod(t, mk::Id(t, gsab), "grow", {mk::Num(t, 48.0)}));
+      call_views(true, false);
+      break;
+    }
+    case 1: {
+      // Optimized builtin reductions: `String.prototype.match`,
+      // `Array.prototype.indexOf`, `Math.min`, and `Array.isArray`.
+      const bool use_loop_phi = r.Chance(kOptimizedViewOpsLoopPhiChance());
+      const std::string_view fn = ctx.builder.FreshName("brf");
+      const std::string_view ps = ctx.builder.FreshName("s");
+      const std::string_view pp = ctx.builder.FreshName("p");
+      const std::string_view pa = ctx.builder.FreshName("a");
+      const std::string_view px = ctx.builder.FreshName("x");
+      const std::string_view py = ctx.builder.FreshName("y");
+      Statements body;
+      const std::string_view m = ctx.builder.FreshName("m");
+      const std::string_view idx = ctx.builder.FreshName("i");
+      const std::string_view mn = ctx.builder.FreshName("mn");
+      const std::string_view is_a = ctx.builder.FreshName("ia");
+      if (use_loop_phi) {
+        const std::string_view fm = ctx.builder.FreshName("fm");
+        const std::string_view fi = ctx.builder.FreshName("fi");
+        const std::string_view fmn = ctx.builder.FreshName("fmn");
+        const std::string_view fa = ctx.builder.FreshName("fa");
+        const std::string_view li = ctx.builder.FreshName("k");
+        const int iters = kOptimizedViewOpsLoopPhiIters.AsInt();
+        auto str_match = [&]() {
+          return mk::Member(t, mk::Member(t, mk::Id(t, "String"), "prototype"),
+                            "match");
+        };
+        auto arr_index_of = [&]() {
+          return mk::Member(t, mk::Member(t, mk::Id(t, "Array"), "prototype"),
+                            "indexOf");
+        };
+        auto math_min = [&]() {
+          return mk::Member(t, mk::Id(t, "Math"), "min");
+        };
+        auto arr_is_array = [&]() {
+          return mk::Member(t, mk::Id(t, "Array"), "isArray");
+        };
+        body.push_back(mk::Let(t, fm, str_match()));
+        body.push_back(mk::Let(t, fi, arr_index_of()));
+        body.push_back(mk::Let(t, fmn, math_min()));
+        body.push_back(mk::Let(t, fa, arr_is_array()));
+        body.push_back(mk::Let(t, m, mk::Undefined(t)));
+        body.push_back(mk::Let(t, idx, mk::Num(t, 0)));
+        body.push_back(mk::Let(t, mn, mk::Num(t, 0)));
+        body.push_back(mk::Let(t, is_a, mk::Bool(t, false)));
+        Statements loop_body = {
+            cg.Stmt(mk::Assign(t, mk::Id(t, m),
+                               mk::CallMethod(t, mk::Id(t, fm), "call",
+                                              {mk::Id(t, ps), mk::Id(t, pp)}))),
+            cg.Stmt(mk::Assign(
+                t, mk::Id(t, idx),
+                mk::CallMethod(t, mk::Id(t, fi), "call",
+                               {mk::Id(t, pa), mk::Id(t, px), mk::Num(t, 0)}))),
+            cg.Stmt(mk::Assign(
+                t, mk::Id(t, mn),
+                mk::Call(t, mk::Id(t, fmn),
+                         {mk::Id(t, px), mk::Id(t, py), mk::Num(t, 0)}))),
+            cg.Stmt(mk::Assign(t, mk::Id(t, is_a),
+                               mk::Call(t, mk::Id(t, fa), {mk::Id(t, pa)}))),
+            mk::If(
+                t,
+                mk::Binary(t, BinaryOp::kStrictEq, mk::Id(t, li),
+                           mk::Num(t, 1)),
+                mk::Block(
+                    t,
+                    {cg.Stmt(mk::Assign(t, mk::Id(t, fm), str_match())),
+                     cg.Stmt(mk::Assign(t, mk::Id(t, fi), arr_index_of())),
+                     cg.Stmt(mk::Assign(t, mk::Id(t, fmn), math_min())),
+                     cg.Stmt(mk::Assign(t, mk::Id(t, fa), arr_is_array()))})),
+        };
+        body.push_back(mk::CountedLoop(t, li,
+                                       mk::Num(t, static_cast<double>(iters)),
+                                       mk::Block(t, std::move(loop_body))));
+      } else {
+        body.push_back(mk::Let(
+            t, m, mk::CallMethod(t, mk::Id(t, ps), "match", {mk::Id(t, pp)})));
+        body.push_back(mk::Let(t, idx,
+                               mk::CallMethod(t, mk::Id(t, pa), "indexOf",
+                                              {mk::Id(t, px), mk::Num(t, 0)})));
+        body.push_back(mk::Let(
+            t, mn,
+            mk::CallMethod(t, mk::Id(t, "Math"), "min",
+                           {mk::Id(t, px), mk::Id(t, py), mk::Num(t, 0)})));
+        body.push_back(mk::Let(
+            t, is_a,
+            mk::CallMethod(t, mk::Id(t, "Array"), "isArray", {mk::Id(t, pa)})));
+      }
+      body.push_back(
+          mk::Return(t, mk::Array(t, {mk::Id(t, m), mk::Id(t, idx),
+                                      mk::Id(t, mn), mk::Id(t, is_a)})));
+      Push(out, mk::FunctionDecl(t, fn, {ps, pp, pa, px, py}, std::move(body)));
+      ctx.Declare(fn, JsType::kFunction);
+
+      auto emit_call = [&](Expression* pat, Expression* arr, Expression* x,
+                           Expression* y) {
+        emit_try(
+            mk::Call(t, mk::Id(t, fn), {mk::Str(t, "ab12ab"), pat, arr, x, y}));
+      };
+      if (ctx.natives) {
+        Push(out, cg.Stmt(mk::Native(t, "PrepareFunctionForOptimization",
+                                     {mk::Id(t, fn)})));
+      }
+      const bool use_regexp_pat = r.Coin();
+      const int warmups = kOptimizedViewOpsWarmupIters.AsInt();
+      for (int i = 0; i < warmups; ++i) {
+        Expression* pat =
+            use_regexp_pat ? static_cast<Expression*>(mk::RegExp(t, "ab", "g"))
+                           : static_cast<Expression*>(mk::Str(t, "ab"));
+        emit_call(pat,
+                  mk::Array(t, {mk::Num(t, 1), mk::Num(t, 2), mk::Num(t, 3)}),
+                  mk::Num(t, 2), mk::Num(t, -1.5));
+      }
+      if (ctx.natives) {
+        Push(out, cg.Stmt(mk::Native(t, "OptimizeFunctionOnNextCall",
+                                     {mk::Id(t, fn)})));
+      }
+      emit_call(use_regexp_pat
+                    ? static_cast<Expression*>(mk::RegExp(t, "ab", "g"))
+                    : static_cast<Expression*>(mk::Num(t, 12)),
+                mk::Array(t, {mk::Num(t, 1.5), mk::Num(t, 2.5)}),
+                mk::Num(t, 2.5), mk::Num(t, -0.0));
+      emit_call(
+          mk::Object(
+              t, {mk::Method(t, "toString",
+                             mk::Function(t, "", {},
+                                          {mk::Return(t, mk::Str(t, "ab"))}))}),
+          mk::New(t, mk::Id(t, "Proxy"),
+                  {mk::Array(t, {mk::Num(t, 1)}), mk::Object(t, {})}),
+          mk::Num(t, 1), mk::Id(t, "NaN"));
+      break;
+    }
+    case 2: {
+      // RAB/GSAB `TypedArray` with `Symbol.species` alias and `TypedArray`
+      // subclass `.from` across element kinds.
+      const TypedArrayKind& kind_a = pick_rab_kind();
+      const bool shared = r.Coin();
+      // Allocate 64 bytes so every `TypedArray` kind holds at least 8 elements.
+      const std::string_view buf = emit_guarded(
+          mk::New(t, mk::Id(t, shared ? "SharedArrayBuffer" : "ArrayBuffer"),
+                  {mk::Num(t, 64), BufferOptions(ctx, 128)}),
+          JsType::kArrayBuffer, shared ? "gsab" : "rab");
+      auto elem_lit = [&](bool is_bi, int n) -> Expression* {
+        if (is_bi) {
+          return mk::BigInt(t, std::to_string(n));
+        }
+        return mk::Num(t, static_cast<double>(n));
+      };
+      if (r.Coin()) {
+        // `Symbol.species` returning the same RAB/GSAB `TypedArray`.
+        const std::string_view ta =
+            emit_guarded(mk::New(t, mk::Id(t, kind_a.name), {mk::Id(t, buf)}),
+                         JsType::kTypedArray, "ta");
+        emit_try(mk::Assign(t, mk::Index(t, mk::Id(t, ta), mk::Num(t, 0)),
+                            elem_lit(kind_a.bigint, 1)));
+        emit_try(mk::Assign(t, mk::Index(t, mk::Id(t, ta), mk::Num(t, 1)),
+                            elem_lit(kind_a.bigint, 2)));
+        Expression* ctor_obj = mk::Object(
+            t, {mk::Prop(
+                   t, WellKnownSymbol(t, "species"),
+                   cg.HookCallable(
+                       mk::Function(t, "", {}, {mk::Return(t, mk::Id(t, ta))}),
+                       JsType::kUnknown, CodeGen::HookWork::kKeep),
+                   /*computed=*/true)});
+        emit_try(mk::Assign(t, mk::Member(t, mk::Id(t, ta), "constructor"),
+                            ctor_obj));
+        if (r.Coin()) {
+          emit_guarded(
+              mk::CallMethod(t, mk::Id(t, ta), "slice", {mk::Num(t, 0)}),
+              JsType::kTypedArray, "sl");
+        } else {
+          std::string_view xp = ctx.builder.FreshName("x");
+          emit_guarded(mk::CallMethod(t, mk::Id(t, ta), "map",
+                                      {mk::ArrowExpr(t, {xp}, mk::Id(t, xp))}),
+                       JsType::kTypedArray, "mp");
+        }
+      } else {
+        // `class Sub extends KindA { constructor() { super(buf); } };
+        // Sub.from(src)` with matching numeric or BigInt source kinds.
+        const std::string_view sub = ctx.builder.FreshName("SubTA");
+        FunctionExpression* ctor_fn = mk::Function(
+            t, "", {},
+            {cg.Stmt(mk::Call(t, t->New<fast::Super>(), {mk::Id(t, buf)}))});
+        MethodDefinition* ctor_m = mk::ClassMethod(t, "constructor", ctor_fn,
+                                                   MethodKind::kConstructor);
+        Push(out, mk::ClassDecl(t, sub, mk::Id(t, kind_a.name), {ctor_m}));
+        ctx.Declare(sub, JsType::kClass, true);
+        std::string_view src_kind_name;
+        if (kind_a.bigint) {
+          src_kind_name = r.Coin() ? "BigUint64Array" : "BigInt64Array";
+        } else {
+          const TypedArrayKind& kind_b = pick_num_kind();
+          src_kind_name = kind_b.name;
+        }
+        Expression* init_arr = mk::Array(
+            t, {elem_lit(kind_a.bigint, 1), elem_lit(kind_a.bigint, 2),
+                elem_lit(kind_a.bigint, 3), elem_lit(kind_a.bigint, 4)});
+        const std::string_view src_ta =
+            emit_guarded(mk::New(t, mk::Id(t, src_kind_name), {init_arr}),
+                         JsType::kTypedArray, "sta");
+        emit_guarded(
+            mk::CallMethod(t, mk::Id(t, sub), "from", {mk::Id(t, src_ta)}),
+            JsType::kTypedArray, "fta");
+        // Also exercise `CopyElementsFromTypedArray` via `.set()` on RAB/GSAB.
+        const std::string_view dst_ta =
+            emit_guarded(mk::New(t, mk::Id(t, kind_a.name), {mk::Id(t, buf)}),
+                         JsType::kTypedArray, "dta");
+        emit_try(mk::CallMethod(t, mk::Id(t, dst_ta), "set",
+                                {mk::Id(t, src_ta), mk::Num(t, 1)}));
+      }
+      break;
+    }
+    default: {
+      // Non-blocking `Atomics.waitAsync` on `BigInt64Array` and `Int32Array`
+      // over fixed or growable `SharedArrayBuffer`.
+      const bool growable = r.Coin();
+      const bool bigint = r.Chance(kOptimizedViewOpsWaitBigIntChance());
+      auto atom_val = [&](const char* bi, double num) -> Expression* {
+        if (bigint) {
+          return mk::BigInt(t, bi);
+        }
+        return mk::Num(t, num);
+      };
+      Expression* sab_expr =
+          growable
+              ? mk::New(t, mk::Id(t, "SharedArrayBuffer"),
+                        {mk::Num(t, 32), BufferOptions(ctx, 64)})
+              : mk::New(t, mk::Id(t, "SharedArrayBuffer"), {mk::Num(t, 32)});
+      const std::string_view sab =
+          emit_guarded(sab_expr, JsType::kArrayBuffer, "sab");
+      const std::string_view ta = emit_guarded(
+          mk::New(t, mk::Id(t, bigint ? "BigInt64Array" : "Int32Array"),
+                  {mk::Id(t, sab)}),
+          JsType::kTypedArray, "ta");
+      const double idx = static_cast<double>(r.Range(0, 2));
+      Expression* expected = r.Coin() ? atom_val("7", 7) : atom_val("8", 8);
+      const int max_tmo = kOptimizedViewOpsWaitTimeoutMax.AsInt();
+      Expression* timeout = nullptr;
+      switch (r.Index(4)) {
+        case 0:
+          timeout = mk::Num(t, 0);
+          break;
+        case 1:
+          timeout = mk::Num(t, static_cast<double>(r.Range(0, max_tmo)));
+          break;
+        case 2:
+          timeout = mk::Num(t, -1);
+          break;
+        default:
+          timeout = mk::Id(t, "NaN");
+          break;
+      }
+      emit_try(
+          mk::CallMethod(t, mk::Id(t, "Atomics"), "store",
+                         {mk::Id(t, ta), mk::Num(t, idx), atom_val("7", 7)}));
+      const std::string_view res = emit_guarded(
+          mk::CallMethod(t, mk::Id(t, "Atomics"), "waitAsync",
+                         {mk::Id(t, ta), mk::Num(t, idx), expected, timeout}),
+          JsType::kObject, "wa");
+      emit_try(mk::CallMethod(t, mk::Id(t, "Atomics"), "notify",
+                              {mk::Id(t, ta), mk::Num(t, idx), mk::Num(t, 1)}));
+      if (growable) {
+        emit_try(mk::CallMethod(t, mk::Id(t, sab), "grow", {mk::Num(t, 48)}));
+        emit_guarded(mk::CallMethod(t, mk::Id(t, "Atomics"), "waitAsync",
+                                    {mk::Id(t, ta), mk::Num(t, 4),
+                                     atom_val("0", 0), mk::Num(t, 0)}),
+                     JsType::kObject, "wa");
+      }
+      // Attach a rejection handler when `waitAsync` returns a pending promise.
+      emit_try(mk::CallMethod(
+          t,
+          mk::CallMethod(t, mk::Id(t, "Promise"), "resolve",
+                         {mk::Member(t, mk::Id(t, res), "value")}),
+          "catch", {mk::Arrow(t, {}, {})}));
+      break;
+    }
+  }
+  return true;
+}
+
 // --- using, for-of with using, DisposableStack ------------------------------
 
 REDLINE_TUNABLE(kUsingReuseChance, "generators.UsingDecl.reuse_chance", 0.5, 0,
@@ -1416,17 +2696,22 @@ REDLINE_TUNABLE(kUsingGuardChance, "generators.UsingDecl.guard_chance", 0.3, 0,
                 "error of the dispose method does not end the program");
 
 // A value for `using` (or `await using`): a visible disposable, a new one,
-// a new DisposableStack, null or undefined.
-Expression* UsingOperand(GenContext& ctx, CodeGen& cg, bool is_await) {
+// a new DisposableStack, null or undefined. *may_fail becomes true if the
+// disposal calls a function that is not a dispose method.
+Expression* UsingOperand(GenContext& ctx, CodeGen& cg, bool is_await,
+                         bool* may_fail) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
   if (r.Chance(kUsingNullishChance())) {
     return cg.Nullish();
   }
   if (r.Chance(kUsingReuseChance())) {
-    std::vector<std::string_view> names = VisibleDisposables(ctx, is_await);
-    if (!names.empty()) {
-      return mk::Id(t, r.Pick(names));
+    std::vector<DisposableVariable> variables =
+        VisibleDisposables(ctx, is_await);
+    if (!variables.empty()) {
+      const DisposableVariable& v = r.Pick(variables);
+      *may_fail = *may_fail || v.may_fail;
+      return mk::Id(t, v.name);
     }
   }
   if (r.Chance(kUsingStackChance())) {
@@ -1438,10 +2723,11 @@ Expression* UsingOperand(GenContext& ctx, CodeGen& cg, bool is_await) {
   const bool async_symbol = is_await && r.Coin();
   FunctionExpression* method =
       DisposeMethod(ctx, cg, async_symbol && r.Coin(), /*in_class=*/false);
-  return mk::Object(
-      t, {ComputedMethod(
-             t, WellKnownSymbol(t, async_symbol ? "asyncDispose" : "dispose"),
-             method)});
+  bool foreign = false;
+  Property* hook = SymbolHookProperty(
+      cg, async_symbol ? "asyncDispose" : "dispose", method, &foreign);
+  *may_fail = *may_fail || foreign;
+  return mk::Object(t, {hook});
 }
 
 // `{ using x = <disposable>; ... }`: code with x visible, then the disposal
@@ -1451,7 +2737,8 @@ Expression* UsingOperand(GenContext& ctx, CodeGen& cg, bool is_await) {
 bool UsingBlock(GenContext& ctx, CodeGen& cg, Statements* out, bool is_await) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
-  Expression* init = UsingOperand(ctx, cg, is_await);
+  bool may_fail = false;
+  Expression* init = UsingOperand(ctx, cg, is_await, &may_fail);
   std::string_view name =
       ctx.builder.FreshName(is_await ? "await_using_var" : "using_var");
   GenContext inner = ctx.Inner(false, false);
@@ -1464,7 +2751,7 @@ bool UsingBlock(GenContext& ctx, CodeGen& cg, Statements* out, bool is_await) {
        icg.Body(inner, 1 + r.SmallCount(kUsingMaxStatements.AsInt() - 1))) {
     body.push_back(s);
   }
-  if (r.Chance(kUsingGuardChance())) {
+  if (r.Chance(kUsingGuardChance()) || may_fail) {
     Push(out, mk::Try(t, std::move(body), ctx.builder.FreshName("e"), {}));
   } else {
     Push(out, mk::Block(t, std::move(body)));
@@ -1495,8 +2782,11 @@ bool GenForOfUsing(GenContext& ctx, CodeGen& cg, Statements* out) {
   const bool for_await = in_async && r.Coin();
   const int count = 1 + r.SmallCount(kForOfUsingMaxValues.AsInt() - 1);
   std::vector<Expression*> values;
+  values.reserve(static_cast<size_t>(count));
+  bool may_fail = false;
   for (int k = 0; k < count; k++) {
-    values.push_back(UsingOperand(ctx, cg, await_using || for_await));
+    values.push_back(
+        UsingOperand(ctx, cg, await_using || for_await, &may_fail));
   }
   Expression* iterable = nullptr;
   if (for_await && r.Chance(kForOfUsingGeneratorChance())) {
@@ -1521,7 +2811,7 @@ bool GenForOfUsing(GenContext& ctx, CodeGen& cg, Statements* out) {
   Statement* loop = mk::ForOf(
       t, await_using ? VariableKind::kAwaitUsing : VariableKind::kUsing, name,
       iterable, mk::Block(t, std::move(body)), for_await);
-  if (r.Chance(kUsingGuardChance())) {
+  if (r.Chance(kUsingGuardChance()) || may_fail) {
     Push(out, mk::Try(t, {loop}, ctx.builder.FreshName("e"), {}));
   } else {
     Push(out, loop);
@@ -1604,7 +2894,7 @@ bool GenDisposableStackOps(GenContext& ctx, CodeGen& cg, Statements* out) {
       case 0:
         // use() takes a disposable, null or undefined. It returns it.
         call = mk::CallMethod(t, mk::Id(t, stack), "use",
-                              {UsingOperand(ctx, cg, is_async)});
+                              {UsingOperand(ctx, cg, is_async, &may_throw)});
         may_throw = true;  // the dispose method may throw
         break;
       case 1:
@@ -1743,6 +3033,41 @@ bool GenGcNative(GenContext& ctx, CodeGen& cg, Statements* out) {
   return true;
 }
 
+// Returns a numeric literal. Replaces `NaN` or `Infinity` with `0` when the
+// scope can shadow that name.
+Expression* Float64Literal(CodeGen& cg) {
+  Expression* value = cg.Number();
+  auto* lit = value->As<NumericLiteral>();
+  if (lit == nullptr || (!std::isnan(lit->value) && !std::isinf(lit->value))) {
+    return value;
+  }
+  const std::string_view name = std::isnan(lit->value) ? "NaN" : "Infinity";
+  return cg.ImplicitGlobalAllowed(name) ? value : mk::Num(cg.tree(), 0.0);
+}
+
+REDLINE_TUNABLE(
+    kTurboshaftConstantDeclFloat64Chance,
+    "generators.TurboshaftConstantDecl.float64_chance", 0.5, 0, 1,
+    "probability that TurboshaftConstantDecl emits %TurboshaftFloat64Constant "
+    "instead of %TurboshaftInt32Constant");
+
+// Emits `let v = %TurboshaftInt32Constant(i)` or
+// `let v = %TurboshaftFloat64Constant(n)`. Both intrinsics hide a constant
+// from Maglev when `is_turbolev()` is true. Otherwise they call the runtime.
+bool GenTurboshaftConstantDecl(GenContext& ctx, CodeGen& cg, Statements* out) {
+  if (!ctx.natives) {
+    return false;
+  }
+  const bool as_float =
+      ctx.rng().Chance(kTurboshaftConstantDeclFloat64Chance());
+  Expression* call =
+      as_float ? mk::Native(T(ctx), "TurboshaftFloat64Constant",
+                            {Float64Literal(cg)})
+               : mk::Native(T(ctx), "TurboshaftInt32Constant", {cg.Int32()});
+  Push(out, cg.Declare(call, JsType::kNumber));
+  return true;
+}
+
 // `%VerifyType(v)` on a visible value, after Fuzzilli's
 // TurbofanVerifyTypeGenerator (V8CommonProfile.swift:232 at the comparison
 // commit). It checks the type that Turbofan inferred for v.
@@ -1752,6 +3077,19 @@ bool GenVerifyType(GenContext& ctx, CodeGen& cg, Statements* out) {
     return false;
   }
   Push(out, cg.Stmt(mk::Native(T(ctx), "VerifyType", {value})));
+  return true;
+}
+
+// Emits `%HeapObjectVerify(v)` on a visible value to check V8 heap invariants.
+bool GenHeapObjectVerify(GenContext& ctx, CodeGen& cg, Statements* out) {
+  if (!ctx.natives) {
+    return false;
+  }
+  Identifier* value = cg.Variable();
+  if (value == nullptr) {
+    return false;
+  }
+  Push(out, cg.Stmt(mk::Native(T(ctx), "HeapObjectVerify", {value})));
   return true;
 }
 
@@ -1765,17 +3103,20 @@ bool NativeArgumentsFor(CodeGen& cg, std::string_view name,
     *args = {StringOperand(ctx, cg), LongString(ctx)};
   } else if (name == "ConstructSlicedString") {
     // An integer offset into a string that is long enough to slice.
-    *args = {LongString(ctx),
+    *args = {LongOrStringOperand(ctx, cg),
              mk::Num(t, static_cast<double>(ctx.rng().Range(
                             1, kSpecialValueSliceMaxOffset.AsInt())))};
   } else if (name == "ConstructThinString") {
-    *args = {LongString(ctx)};
-  } else if (name == "ConstructInternalizedString" ||
-             name == "InternalizeString" || name == "FlattenString") {
+    *args = {LongOrStringOperand(ctx, cg)};
+  } else if (name == "ConstructInternalizedString") {
     *args = {StringOperand(ctx, cg)};
   } else if (name == "AllocateHeapNumberWithValue") {
     Expression* value = VariableOfTypes(ctx, {JsType::kNumber});
     *args = {value != nullptr ? value : cg.Number()};
+  } else if (name == "TurboshaftInt32Constant") {
+    *args = {cg.Int32()};
+  } else if (name == "TurboshaftFloat64Constant") {
+    *args = {Float64Literal(cg)};
   } else if (name == "SetAllocationTimeout") {
     *args = AllocationTimeoutArguments(ctx);
   } else if (name == "SetDispatchTableGCInterval") {
@@ -1783,6 +3124,29 @@ bool NativeArgumentsFor(CodeGen& cg, std::string_view name,
                             kDispatchTableGcMinInterval.AsInt(),
                             std::max(kDispatchTableGcMinInterval.AsInt(),
                                      kDispatchTableGcMaxInterval.AsInt()))))};
+  } else if (name == "SetForceSlowPath") {
+    *args = {cg.Boolean()};
+  } else if (name == "DisableEagerInlining") {
+    Identifier* fn = cg.Variable(JsType::kFunction);
+    *args = {fn != nullptr ? static_cast<Expression*>(fn)
+                           : cg.Value(JsType::kFunction, 1)};
+  } else if (name == "ShareObject") {
+    *args = {cg.Value(JsType::kUnknown, 1)};
+  } else if (name == "ArrayBufferSetDetachKey") {
+    Expression* buf = VariableOfTypes(ctx, {JsType::kArrayBuffer});
+    if (buf == nullptr) {
+      buf = cg.Instance(JsType::kArrayBuffer, 1);
+    }
+    if (buf == nullptr) {
+      buf = mk::New(t, mk::Id(t, "ArrayBuffer"), {mk::Num(t, 16)});
+    }
+    *args = {buf, cg.Value(JsType::kUnknown, 1)};
+  } else if (name == "OptimizeOsr") {
+    if (ctx.rng().Index(6) == 0) {
+      *args = {mk::Num(t, 1)};
+    } else {
+      args->clear();
+    }
   } else {
     return false;
   }
@@ -1857,9 +3221,25 @@ void AddValueGenerators(const AddGeneratorFn& add) {
       "%SetDispatchTableGCInterval(n) / gc({type, execution})",
       0.5, kNoRequirement, GenGcNative);
   add("VerifyType", "%VerifyType(v)", 0.3, kNoRequirement, GenVerifyType);
+  add("HeapObjectVerify", "%HeapObjectVerify(v)", 0.3, kNoRequirement,
+      GenHeapObjectVerify);
   add("SpecialValueDecl",
       "let v = %GetHoleNaN() / %ConstructThinString(s) / %WasmStruct() ...", 1,
       kNoRequirement, GenSpecialValueDecl);
+  add("StringReprOps",
+      "string representations, encoding helpers, and string-table consumers", 1,
+      kNoRequirement, GenStringReprOps);
+  add("StringCodecSearch",
+      "long one-byte and two-byte string search, trim, replaceAll, "
+      "fromCharCode sweeps, streaming Base64, and two-byte RegExp patterns",
+      1, kNoRequirement, GenStringCodecSearch);
+  add("OptimizedViewOps",
+      "optimized DataView and builtin reductions, RAB/GSAB species aliasing "
+      "and subclass from, and Atomics.waitAsync",
+      1, kNoRequirement, GenOptimizedViewOps);
+  add("TurboshaftConstantDecl",
+      "let v = %TurboshaftInt32Constant(i) / %TurboshaftFloat64Constant(n)", 1,
+      kNoRequirement, GenTurboshaftConstantDecl);
 }
 
 }  // namespace redline

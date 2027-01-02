@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -284,29 +285,44 @@ struct ExtendingLoadMatcher {
     // When loading a 64-bit value and shifting by 32, we should
     // just load and sign-extend the interesting 4 bytes instead.
     // This happens, for example, when we're loading and untagging SMIs.
-    const Operation& lhs = selector_->Get(shift.left());
     int64_t constant_rhs;
-
-    if (lhs.Is<LoadOp>() &&
-        selector_->MatchIntegralWord64Constant(shift.right(), &constant_rhs) &&
-        constant_rhs == 32 && selector_->CanCover(node, shift.left())) {
-      Loong64OperandGenerator g(selector_);
-
-      const LoadOp& load = lhs.Cast<LoadOp>();
-      base_ = load.base();
-      opcode_ = kLoong64Ld_w;
-      if (load.index().has_value()) {
-        int64_t index_constant;
-        if (selector_->MatchIntegralWord64Constant(load.index().value(),
-                                                   &index_constant)) {
-          DCHECK_EQ(load.element_size_log2, 0);
-          immediate_ = index_constant + 4;
-          matches_ = g.CanBeImmediate(immediate_, kLoong64Ld_w);
-        }
-      } else {
-        immediate_ = load.offset + 4;
+    if (!selector_->MatchIntegralWord64Constant(shift.right(), &constant_rhs) ||
+        constant_rhs != 32 || !selector_->CanCover(node, shift.left())) {
+      return;
+    }
+    OpIndex load_index = shift.left();
+    // The Smi is usually loaded as a tagged value and cast to a word before it
+    // is shifted.
+    if (const TaggedBitcastOp* bitcast =
+            selector_->Get(load_index).TryCast<TaggedBitcastOp>()) {
+      if (bitcast->from != RegisterRepresentation::Tagged() ||
+          bitcast->to != RegisterRepresentation::Word64() ||
+          !selector_->CanCover(load_index, bitcast->input())) {
+        return;
+      }
+      load_index = bitcast->input();
+    }
+    const LoadOp* load = selector_->Get(load_index).TryCast<LoadOp>();
+    // The upper half is only at offset 4 if the load reads all 8 bytes, which
+    // a compressed tagged load does not.
+    if (load == nullptr || load->loaded_rep.SizeInBytes() != 8 ||
+        load->kind.is_atomic() || load->kind.with_trap_handler) {
+      return;
+    }
+    Loong64OperandGenerator g(selector_);
+    base_ = load->base();
+    opcode_ = kLoong64Ld_w;
+    if (load->index().has_value()) {
+      int64_t index_constant;
+      if (selector_->MatchIntegralWord64Constant(load->index().value(),
+                                                 &index_constant)) {
+        DCHECK_EQ(load->element_size_log2, 0);
+        immediate_ = index_constant + 4;
         matches_ = g.CanBeImmediate(immediate_, kLoong64Ld_w);
       }
+    } else {
+      immediate_ = load->offset + 4;
+      matches_ = g.CanBeImmediate(immediate_, kLoong64Ld_w);
     }
   }
 };
@@ -323,7 +339,7 @@ bool TryEmitExtendingLoad(InstructionSelector* selector, OpIndex node,
     DCHECK(is_int32(m.immediate()));
     inputs[1] = g.TempImmediate(static_cast<int32_t>(m.immediate()));
     InstructionOperand outputs[] = {g.DefineAsRegister(output_node)};
-    selector->Emit(opcode, arraysize(outputs), outputs, arraysize(inputs),
+    selector->Emit(opcode, std::size(outputs), outputs, std::size(inputs),
                    inputs);
     return true;
   }
@@ -414,8 +430,8 @@ static void VisitBinop(InstructionSelector* selector, turboshaft::OpIndex node,
 
   DCHECK_NE(0u, input_count);
   DCHECK_EQ(1u, output_count);
-  DCHECK_GE(arraysize(inputs), input_count);
-  DCHECK_GE(arraysize(outputs), output_count);
+  DCHECK_GE(std::size(inputs), input_count);
+  DCHECK_GE(std::size(outputs), output_count);
 
   selector->EmitWithContinuation(opcode, output_count, outputs, input_count,
                                  inputs, cont);
@@ -1678,7 +1694,7 @@ void InstructionSelector::VisitInt32Div(OpIndex node) {
 
   auto [left, right] = Inputs<WordBinopOp>(node);
   Emit(kLoong64Div_w, g.DefineSameAsFirst(node), g.UseRegister(left),
-       g.UseRegister(right));
+       g.UseUniqueRegister(right));
 }
 
 void InstructionSelector::VisitUint32Div(OpIndex node) {
@@ -1686,7 +1702,7 @@ void InstructionSelector::VisitUint32Div(OpIndex node) {
 
   auto [left, right] = Inputs<WordBinopOp>(node);
   Emit(kLoong64Div_wu, g.DefineSameAsFirst(node), g.UseRegister(left),
-       g.UseRegister(right));
+       g.UseUniqueRegister(right));
 }
 
 void InstructionSelector::VisitInt32Mod(OpIndex node) {
@@ -1706,7 +1722,7 @@ void InstructionSelector::VisitInt64Div(OpIndex node) {
 
   auto [left, right] = Inputs<WordBinopOp>(node);
   Emit(kLoong64Div_d, g.DefineSameAsFirst(node), g.UseRegister(left),
-       g.UseRegister(right));
+       g.UseUniqueRegister(right));
 }
 
 void InstructionSelector::VisitUint64Div(OpIndex node) {
@@ -1714,7 +1730,7 @@ void InstructionSelector::VisitUint64Div(OpIndex node) {
 
   auto [left, right] = Inputs<WordBinopOp>(node);
   Emit(kLoong64Div_du, g.DefineSameAsFirst(node), g.UseRegister(left),
-       g.UseRegister(right));
+       g.UseUniqueRegister(right));
 }
 
 void InstructionSelector::VisitInt64Mod(OpIndex node) {
@@ -2017,8 +2033,11 @@ void InstructionSelector::VisitTruncateInt64ToInt32(OpIndex node) {
   // TODO(loong64): Check TruncateInt64ToInt32 in VisitNode
   OpIndex value = this->Get(node).input(0);
   if (CanCover(node, value)) {
-    if (Get(value).Is<Opmask::kWord64ShiftRightArithmetic>()) {
-      const ShiftOp& shift = Cast<ShiftOp>(value);
+    if (const ShiftOp* shift_op = Get(value).TryCast<ShiftOp>();
+        shift_op != nullptr && shift_op->rep == WordRepresentation::Word64() &&
+        (shift_op->kind == ShiftOp::Kind::kShiftRightArithmetic ||
+         shift_op->kind == ShiftOp::Kind::kShiftRightArithmeticShiftOutZeros)) {
+      const ShiftOp& shift = *shift_op;
       auto shift_value = shift.right();
       if (CanCover(value, shift.left()) &&
           TryEmitExtendingLoad(this, value, node)) {
@@ -2298,21 +2317,7 @@ void InstructionSelector::EmitPrepareResults(
   Loong64OperandGenerator g(this);
 
   for (PushParameter output : *results) {
-#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
-    if (!output.location.IsCallerFrameSlot()) {
-      if (!output.op.IsInvalid()) {
-        DCHECK(output.node.valid());
-        InstructionOperand result_op = g.DefineAsRegister(output.node);
-        InstructionCode opcode = output.needs_decompression
-                                     ? kLoong64LoadDecompressTagged
-                                     : kLoong64Mov32;
-        Emit(opcode, 1, &result_op, 1, &output.op);
-      }
-      continue;
-    }
-#else
     if (!output.location.IsCallerFrameSlot()) continue;
-#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
     // Skip any alignment holes in nodes.
     if (output.node.valid()) {
       DCHECK(!call_descriptor->IsCFunctionCall());
@@ -2332,11 +2337,7 @@ void InstructionSelector::EmitPrepareResults(
         InstructionOperand temp = g.TempRegister();
         MarkAsRepresentation(MachineRepresentation::kTagged, temp);
         Emit(kLoong64Peek, temp, g.UseImmediate(reverse_slot));
-        InstructionOperand result_op = g.DefineAsRegister(output.node);
-        InstructionCode opcode = output.needs_decompression
-                                     ? kLoong64LoadDecompressTagged
-                                     : kLoong64Mov32;
-        Emit(opcode, 1, &result_op, 1, &temp);
+        EmitDecompressTaggedValue(output.node, temp);
         continue;
       }
 #endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
@@ -2568,7 +2569,8 @@ void VisitAtomicLoad(InstructionSelector* selector, OpIndex node,
   OpIndex base = load.base();
   OpIndex index = load.index();
 
-  // The memory order is ignored.
+  // Atomic loads carry no memory order, so they all use the seq_cst barrier
+  // (DBAR 0x10), which also covers acquire.
   LoadRepresentation load_rep = load.loaded_rep();
   InstructionCode code;
   switch (load_rep.representation()) {
@@ -2647,7 +2649,6 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
   OpIndex value = store.value();
   DCHECK_EQ(store.displacement(), 0);
 
-  // The memory order is ignored.
   AtomicStoreParameters store_params = AtomicStoreParametersOf(selector, node);
   WriteBarrierKind write_barrier_kind = store_params.write_barrier_kind();
   MachineRepresentation rep = store_params.representation();
@@ -2657,12 +2658,10 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
     write_barrier_kind = kFullWriteBarrier;
   }
 
-  InstructionOperand inputs[] = {g.UseUniqueRegister(base),
-                                 g.UseUniqueRegister(index),
-                                 g.UseRegisterAtEndOrImmediateZero(value)};
-  InstructionOperand temps[2] = {};
-  size_t temp_count = 0;
   InstructionCode code;
+
+  InstructionOperand temps[1] = {};
+  size_t temp_count = 0;
 
   if (write_barrier_kind != kNoWriteBarrier &&
       !v8_flags.disable_write_barriers) {
@@ -2681,7 +2680,6 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
           WriteBarrierKindToRecordWriteMode(write_barrier_kind);
       code = kArchAtomicStoreWithWriteBarrier;
       code |= RecordWriteModeField::encode(record_write_mode);
-      temps[temp_count++] = g.TempRegister();
     }
   } else {
     switch (rep) {
@@ -2718,16 +2716,22 @@ void VisitAtomicStore(InstructionSelector* selector, OpIndex node,
   if (store_params.kind() == MemoryAccessKind::kTrapping) {
     code |= AccessModeField::encode(kMemoryAccessTrapping);
   }
+  code |= AtomicMemoryOrderField::encode(store.memory_order().value());
 
   if (g.CanBeImmediate(index, code)) {
-    inputs[1] = g.UseImmediate(index);
+    InstructionOperand inputs[] = {g.UseUniqueRegister(base),
+                                   g.UseImmediate(index),
+                                   g.UseRegisterAtEndOrImmediateZero(value)};
     selector->Emit(code | AddressingModeField::encode(kMode_MRI) |
                        AtomicWidthField::encode(width),
-                   0, nullptr, arraysize(inputs), inputs, temp_count, temps);
+                   0, nullptr, std::size(inputs), inputs, temp_count, temps);
   } else {
+    InstructionOperand inputs[] = {g.UseUniqueRegister(base),
+                                   g.UseUniqueRegister(index),
+                                   g.UseRegisterAtEndOrImmediateZero(value)};
     selector->Emit(code | AddressingModeField::encode(kMode_MRR) |
                        AtomicWidthField::encode(width),
-                   0, nullptr, arraysize(inputs), inputs, temp_count, temps);
+                   0, nullptr, std::size(inputs), inputs, temp_count, temps);
   }
 }
 
@@ -2757,16 +2761,21 @@ void VisitAtomicExchange(InstructionSelector* selector, OpIndex node,
   InstructionOperand outputs[1];
   outputs[0] = g.DefineAsRegister(node);
   InstructionOperand temps[3];
-  temps[0] = g.TempRegister();
-  temps[1] = g.TempRegister();
-  temps[2] = g.TempRegister();
+  size_t temp_count = 0;
+  if (opcode != kAtomicExchangeWord32 &&
+      opcode != kLoong64Word64AtomicExchangeUint64 &&
+      opcode != kAtomicExchangeWithWriteBarrier) {
+    temps[temp_count++] = g.TempRegister();
+    temps[temp_count++] = g.TempRegister();
+    temps[temp_count++] = g.TempRegister();
+  }
   InstructionCode code = opcode | AddressingModeField::encode(addressing_mode) |
                          AtomicWidthField::encode(width);
   if (access_kind == MemoryAccessKind::kTrapping) {
     code |= AccessModeField::encode(kMemoryAccessTrapping);
   }
-  selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                 arraysize(temps), temps);
+  selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                 temp_count, temps);
 }
 
 void VisitAtomicCompareExchange(InstructionSelector* selector, OpIndex node,
@@ -2788,17 +2797,18 @@ void VisitAtomicCompareExchange(InstructionSelector* selector, OpIndex node,
       g.UseUniqueRegister(old_value), g.UseUniqueRegister(new_value)};
   InstructionOperand outputs[1];
   outputs[0] = g.DefineAsRegister(node);
-  InstructionOperand temps[3];
+  InstructionOperand temps[4];
   temps[0] = g.TempRegister();
   temps[1] = g.TempRegister();
   temps[2] = g.TempRegister();
+  temps[3] = g.TempRegister();
   InstructionCode code = opcode | AddressingModeField::encode(addressing_mode) |
                          AtomicWidthField::encode(width);
   if (access_kind == MemoryAccessKind::kTrapping) {
     code |= AccessModeField::encode(kMemoryAccessTrapping);
   }
-  selector->Emit(code, arraysize(outputs), outputs, arraysize(inputs), inputs,
-                 arraysize(temps), temps);
+  selector->Emit(code, std::size(outputs), outputs, std::size(inputs), inputs,
+                 std::size(temps), temps);
 }
 
 void VisitAtomicBinop(InstructionSelector* selector, OpIndex node,
@@ -2811,25 +2821,26 @@ void VisitAtomicBinop(InstructionSelector* selector, OpIndex node,
   OpIndex index = atomic_op.index();
   OpIndex value = atomic_op.value();
 
-  AddressingMode addressing_mode = kMode_MRI;
   InstructionOperand inputs[3];
   size_t input_count = 0;
   inputs[input_count++] = g.UseRegister(base);
-  inputs[input_count++] = g.UseRegister(index);
+  inputs[input_count++] = g.UseOperand(index, opcode);
   inputs[input_count++] = g.UseUniqueRegister(value);
   InstructionOperand outputs[1];
   outputs[0] = g.DefineAsRegister(node);
   InstructionOperand temps[4];
-  temps[0] = g.TempRegister();
-  temps[1] = g.TempRegister();
-  temps[2] = g.TempRegister();
-  temps[3] = g.TempRegister();
-  InstructionCode code = opcode | AddressingModeField::encode(addressing_mode) |
-                         AtomicWidthField::encode(width);
+  size_t temp_count = 0;
+  temps[temp_count++] = g.TempRegister();
+  if (atomic_op.memory_rep.SizeInBytes() < 4) {
+    temps[temp_count++] = g.TempRegister();
+    temps[temp_count++] = g.TempRegister();
+    temps[temp_count++] = g.TempRegister();
+  }
+  InstructionCode code = opcode | AtomicWidthField::encode(width);
   if (access_kind == MemoryAccessKind::kTrapping) {
     code |= AccessModeField::encode(kMemoryAccessTrapping);
   }
-  selector->Emit(code, 1, outputs, input_count, inputs, 4, temps);
+  selector->Emit(code, 1, outputs, input_count, inputs, temp_count, temps);
 }
 
 }  // namespace
@@ -3635,19 +3646,8 @@ void InstructionSelector::VisitS128Const(OpIndex node) {
   const Simd128ConstantOp& constant =
       this->Get(node).template Cast<Simd128ConstantOp>();
   memcpy(val, constant.value.data(), kSimd128Size);
-  // If all bytes are zeros or ones, avoid emitting code for generic constants
-  bool all_zeros = !(val[0] || val[1] || val[2] || val[3]);
-  bool all_ones = val[0] == UINT32_MAX && val[1] == UINT32_MAX &&
-                  val[2] == UINT32_MAX && val[3] == UINT32_MAX;
-  InstructionOperand dst = g.DefineAsRegister(node);
-  if (all_zeros) {
-    Emit(kLoong64S128Zero, dst);
-  } else if (all_ones) {
-    Emit(kLoong64S128AllOnes, dst);
-  } else {
-    Emit(kLoong64S128Const, dst, g.UseImmediate(val[0]), g.UseImmediate(val[1]),
-         g.UseImmediate(val[2]), g.UseImmediate(val[3]));
-  }
+  Emit(kLoong64S128Const, g.DefineAsRegister(node), g.UseImmediate(val[0]),
+       g.UseImmediate(val[1]), g.UseImmediate(val[2]), g.UseImmediate(val[3]));
 }
 
 void InstructionSelector::VisitS128Zero(OpIndex node) {
@@ -3946,7 +3946,7 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
   InstructionOperand temps[] = {g.TempSimd128Register()};
   uint8_t shuffle32x4[4];
   ArchOpcode opcode;
-  if (TryMatchArchShuffle(shuffle, arch_shuffles, arraysize(arch_shuffles),
+  if (TryMatchArchShuffle(shuffle, arch_shuffles, std::size(arch_shuffles),
                           is_swizzle, &opcode)) {
     Emit(opcode, g.DefineAsRegister(node), g.UseRegister(input0),
          g.UseRegister(input1));
@@ -3959,7 +3959,7 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
     Emit(kLoong64S32x4Shuffle, g.DefineAsRegister(node),
          g.UseUniqueRegister(input0), g.UseUniqueRegister(input1),
          g.UseImmediate(SimdShuffle::Pack4Lanes(shuffle32x4)),
-         arraysize(temps2), temps2);
+         std::size(temps2), temps2);
     return;
   }
   Emit(kLoong64I8x16Shuffle, g.DefineAsRegister(node),
@@ -3967,7 +3967,7 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
        g.UseImmediate(SimdShuffle::Pack4Lanes(shuffle)),
        g.UseImmediate(SimdShuffle::Pack4Lanes(shuffle + 4)),
        g.UseImmediate(SimdShuffle::Pack4Lanes(shuffle + 8)),
-       g.UseImmediate(SimdShuffle::Pack4Lanes(shuffle + 12)), arraysize(temps),
+       g.UseImmediate(SimdShuffle::Pack4Lanes(shuffle + 12)), std::size(temps),
        temps);
 }
 
@@ -3981,7 +3981,7 @@ void InstructionSelector::VisitI8x16Swizzle(OpIndex node) {
   // modify output before do the calculation.
   Emit(kLoong64I8x16Swizzle, g.DefineAsRegister(node),
        g.UseUniqueRegister(op.input(0)), g.UseUniqueRegister(op.input(1)),
-       arraysize(temps), temps);
+       std::size(temps), temps);
 }
 
 void InstructionSelector::VisitF32x4Pmin(OpIndex node) {
@@ -4008,7 +4008,7 @@ void InstructionSelector::VisitF64x2Pmax(OpIndex node) {
     InstructionOperand temps[] = {g.TempSimd128Register()};                    \
     Emit(kLoong64ExtMulLow | MiscField::encode(TYPE),                          \
          g.DefineAsRegister(node), g.UseRegister(op.input(0)),                 \
-         g.UseRegister(op.input(1)), arraysize(temps), temps);                 \
+         g.UseRegister(op.input(1)), std::size(temps), temps);                 \
   }                                                                            \
   void InstructionSelector::Visit##OPCODE1##ExtMulHigh##OPCODE2(               \
       OpIndex node) {                                                          \
@@ -4018,7 +4018,7 @@ void InstructionSelector::VisitF64x2Pmax(OpIndex node) {
     InstructionOperand temps[] = {g.TempSimd128Register()};                    \
     Emit(kLoong64ExtMulHigh | MiscField::encode(TYPE),                         \
          g.DefineAsRegister(node), g.UseRegister(op.input(0)),                 \
-         g.UseRegister(op.input(1)), arraysize(temps), temps);                 \
+         g.UseRegister(op.input(1)), std::size(temps), temps);                 \
   }
 
 VISIT_EXT_MUL(I64x2, I32x4S, LSXS32)
@@ -4109,15 +4109,16 @@ InstructionSelector::AlignmentRequirements() {
       FullUnalignedAccessSupport();
 }
 
-void InstructionSelector::EmitDecompressTaggedParam(
-    OpIndex node, InstructionOperand temp_op) {
+void InstructionSelector::EmitDecompressTaggedValue(OpIndex node,
+                                                    InstructionOperand src_op) {
   Loong64OperandGenerator g(this);
   InstructionOperand result_op = g.DefineAsRegister(node);
+  MachineRepresentation rep =
+      sequence()->GetRepresentation(GetVirtualRegister(node));
+  DCHECK(IsAnyTagged(rep) || IsAnyCompressed(rep));
   InstructionCode opcode =
-      Cast<ParameterOp>(node).rep == RegisterRepresentation::Compressed()
-          ? kLoong64Mov32
-          : kLoong64LoadDecompressTagged;
-  Emit(opcode, 1, &result_op, 1, &temp_op);
+      IsAnyCompressed(rep) ? kLoong64Mov32 : kLoong64LoadDecompressTagged;
+  Emit(opcode, 1, &result_op, 1, &src_op);
 }
 
 #undef SIMD_BINOP_LIST

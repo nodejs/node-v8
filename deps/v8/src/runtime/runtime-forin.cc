@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "src/execution/arguments-inl.h"
 #include "src/execution/isolate-inl.h"
 #include "src/heap/factory.h"
 #include "src/objects/keys.h"
@@ -32,7 +33,7 @@ MaybeDirectHandle<ForInEnumeratorHolder> TryCreateEnumeratorHolder(
     if (!IsSmi(length) || Smi::ToInt(length) <= 0) return {};
     elem_len = static_cast<uint32_t>(Smi::ToInt(length));
   } else {
-    elem_len = object->elements()->ulength().value();
+    elem_len = object->elements()->length().value();
     if (elem_len == 0 || !Smi::IsValid(elem_len)) return {};
   }
 
@@ -47,7 +48,7 @@ MaybeDirectHandle<ForInEnumeratorHolder> TryCreateEnumeratorHolder(
       DirectHandle<DescriptorArray> descriptors(map->instance_descriptors(),
                                                 isolate);
       DirectHandle<FixedArray> keys(descriptors->enum_cache()->keys(), isolate);
-      if (static_cast<uint32_t>(enum_length) <= keys->ulength().value()) {
+      if (static_cast<uint32_t>(enum_length) <= keys->length().value()) {
         map->SetEnumLength(enum_length);
       } else {
         FastKeyAccumulator::InitializeFastPropertyEnumCache(isolate, map,
@@ -150,17 +151,11 @@ MaybeDirectHandle<Object> HasEnumerableProperty(
           return it.GetName();
         }
       }
-      case LookupIterator::MODULE_NAMESPACE: {
-        // It triggers evaluation, because this access is like calling
-        // [[GetOwnProperty]] on deferred namespace object.
-        if (JSDeferredModuleNamespace::TriggersEvaluation(&it)) {
-          DirectHandle<JSDeferredModuleNamespace> holder =
-              it.GetHolder<JSDeferredModuleNamespace>();
-          JSDeferredModuleNamespace::EvaluateModuleSync(isolate, holder);
-          RETURN_EXCEPTION_IF_EXCEPTION(isolate);
+      case LookupIterator::MODULE_NAMESPACE:
+        if (!JSModuleNamespace::CheckGetOwnProperty(&it)) {
+          return MaybeDirectHandle<Object>();
         }
         continue;
-      }
       case LookupIterator::STRING_LOOKUP_START_OBJECT:
         UNREACHABLE();
       case LookupIterator::WASM_OBJECT:
@@ -181,14 +176,10 @@ MaybeDirectHandle<Object> HasEnumerableProperty(
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
         // TypedArray out-of-bounds access.
         return isolate->factory()->undefined_value();
-      case LookupIterator::ACCESSOR: {
-        if (IsJSModuleNamespace(*it.GetHolder<Object>())) {
-          result = JSModuleNamespace::GetPropertyAttributes(&it);
-          if (result.IsNothing()) return MaybeDirectHandle<Object>();
-          DCHECK_EQ(0, result.FromJust() & DONT_ENUM);
-        }
-        return it.GetName();
-      }
+      case LookupIterator::ACCESSOR:
+        DCHECK_IMPLIES(IsJSModuleNamespace(*it.GetHolder<Object>()),
+                       (it.property_attributes() & DONT_ENUM) == 0);
+        [[fallthrough]];
       case LookupIterator::DATA:
         return it.GetName();
       case LookupIterator::NOT_FOUND:

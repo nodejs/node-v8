@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "experimental/redline/exec/execution.h"
@@ -24,6 +25,14 @@ namespace redline {
 //    any. Signature: "fatal foo.cc:123 <check>".
 //  - Sanitizer reports: "ERROR: AddressSanitizer: heap-use-after-free ..."
 //    plus the function of the first frame. Signature: "asan <kind> <fn>".
+//    ThreadSanitizer reports use `tsan <kind> <fn>` from
+//    `WARNING: ThreadSanitizer:` and `SUMMARY: ThreadSanitizer:`. When
+//    `SUMMARY:` names no usable frame, the signature uses the first frame.
+//    `UndefinedBehaviorSanitizer` reports use `ubsan <kind> <site>` and
+//    diagnostic `CFI` reports use `cfi <kind> <site>` from
+//    `runtime error:` and `SUMMARY: UndefinedBehaviorSanitizer:`. The
+//    `<site>` is the first non-noise sanitizer frame, or `file:line` when
+//    no symbolized frame is present.
 //  - Signals: "Received signal 11 SEGV_MAPERR ..." plus the first three
 //    frames of the C stack trace that name a function (frames without a
 //    symbol, the stack-trace machinery itself and libc are skipped).
@@ -41,6 +50,14 @@ struct CrashSignature {
   // Also exposed for tests: builds the signature from the raw stderr text.
   static CrashSignature FromOutput(int signal, int exit_code,
                                    const std::string& stderr_text);
+  // True if `a` and `b` are equal, or both name `sig11` with `SEGV_MAPERR`
+  // or `SEGV_ACCERR` and the same non-empty frame suffix. ASLR can change
+  // `SEGV_MAPERR` to `SEGV_ACCERR` across runs of one program.
+  static bool TextsMatch(std::string_view a, std::string_view b);
+
+  bool Matches(const CrashSignature& other) const {
+    return *this == other || TextsMatch(text, other.text);
+  }
 
   bool operator==(const CrashSignature& other) const {
     return hash == other.hash;

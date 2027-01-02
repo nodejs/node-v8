@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 
 #include "src/codegen/machine-type.h"
 #include "src/codegen/optimized-compilation-info.h"
@@ -41,7 +42,7 @@ constexpr MachineType kTypes[] = {
 #endif
     MachineType::Int32(), MachineType::Float32(), MachineType::Float64()};
 
-static constexpr int kNumTypes = arraysize(kTypes);
+static constexpr int kNumTypes = std::size(kTypes);
 
 class InputProvider {
  public:
@@ -138,7 +139,7 @@ CallDescriptor* CreateRandomCallDescriptor(Zone* zone, size_t return_count,
 std::shared_ptr<wasm::NativeModule> AllocateNativeModule(i::Isolate* isolate,
                                                          size_t code_size) {
   auto module = std::make_shared<wasm::WasmModule>();
-  module->num_declared_functions = 1;
+  module->num_defined_functions = 1;
 
   // We have to add the code object to a NativeModule, because the
   // WasmCallDescriptor assumes that code is on the native heap and not

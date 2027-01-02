@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "experimental/redline/core/ast_builder.h"
+#include "experimental/redline/core/known_keys.h"
 #include "experimental/redline/core/tunable.h"
 #include "experimental/redline/fast/printer.h"
 
@@ -74,7 +75,188 @@ JsType ArgumentType(const GenContext& ctx, const Expression* argument) {
       }
     }
   }
-  return Builder::GuessType(argument);
+  return ctx.builder.GuessExpressionType(argument);
+}
+
+Expression* JitTarget::Call(Tree* t, std::vector<Expression*> args) const {
+  if (max_args >= 0 && args.size() > static_cast<size_t>(max_args)) {
+    args.resize(static_cast<size_t>(max_args));
+  }
+  if (construct) {
+    return mk::New(t, mk::Id(t, name), std::move(args));
+  }
+  if (!method.empty()) {
+    Expression* object = mk::Id(t, receiver);
+    Expression* callee =
+        IsIdentifierName(method)
+            ? static_cast<Expression*>(mk::Member(t, object, method))
+            : mk::Index(t, object, mk::Str(t, method));
+    return mk::Call(t, callee, std::move(args));
+  }
+  if (!receiver.empty()) {
+    args.insert(args.begin(), mk::Id(t, receiver));
+    return mk::CallMethod(t, mk::Id(t, name), "call", std::move(args));
+  }
+  return mk::Call(t, mk::Id(t, name), std::move(args));
+}
+
+namespace {
+
+// A function with a receiver that ReceiverJitTarget can pick.
+struct ReceiverCandidate {
+  enum class Kind { kMethod, kGetter, kSetter, kConstructor };
+  std::string_view object;
+  std::string_view key;  // empty for a constructor
+  Kind kind = Kind::kMethod;
+  bool on_prototype = false;  // an accessor of the prototype of `object`
+};
+
+// The class that `binding` names, or nullptr.
+const ClassData* ClassOf(const Binding* binding) {
+  Node* declaration = binding->declaration;
+  if (declaration == nullptr) {
+    return nullptr;
+  }
+  if (auto* cls = declaration->As<ClassDeclaration>()) {
+    return cls;
+  }
+  if (auto* cls = declaration->As<ClassExpression>()) {
+    return cls;
+  }
+  if (auto* declarator = declaration->As<VariableDeclarator>();
+      declarator != nullptr && declarator->target == binding->identifier &&
+      declarator->init != nullptr) {
+    return declarator->init->As<ClassExpression>();
+  }
+  return nullptr;
+}
+
+// Adds the getters and setters among `members` (Property or
+// MethodDefinition nodes) with a known key. For a class, only the static
+// ones or only the ones of the instances.
+void AddAccessors(Tree* t, std::string_view object,
+                  const std::vector<Node*>& members, bool is_static,
+                  bool on_prototype, std::vector<ReceiverCandidate>* out) {
+  using Kind = ReceiverCandidate::Kind;
+  for (const Node* member : members) {
+    std::string_view key;
+    Kind kind = Kind::kMethod;
+    if (const auto* m = member->As<MethodDefinition>()) {
+      if (m->is_static != is_static || (m->method_kind != MethodKind::kGet &&
+                                        m->method_kind != MethodKind::kSet)) {
+        continue;
+      }
+      key = KeyName(t, m->key, m->computed);
+      kind = m->method_kind == MethodKind::kGet ? Kind::kGetter : Kind::kSetter;
+    } else if (const auto* p = member->As<Property>()) {
+      if (p->property_kind == PropertyKind::kInit) {
+        continue;
+      }
+      key = KeyName(t, p->key, p->computed);
+      kind = p->property_kind == PropertyKind::kGet ? Kind::kGetter
+                                                    : Kind::kSetter;
+    }
+    if (!key.empty() && kind != Kind::kMethod) {
+      out->push_back({object, key, kind, on_prototype});
+    }
+  }
+}
+
+}  // namespace
+
+bool ReceiverJitTarget(GenContext& ctx, std::vector<Statement*>* out,
+                       JitTarget* target) {
+  using Kind = ReceiverCandidate::Kind;
+  Tree* t = ctx.tree();
+  Builder& b = ctx.builder;
+  std::vector<ReceiverCandidate> candidates;
+  for (const Variable& v : ctx.visible) {
+    // The value of an assigned variable may have none of these functions.
+    if (v.name == "arguments" || v.name == "eval" ||
+        (v.binding != nullptr && v.binding->assigned)) {
+      continue;
+    }
+    if (v.type == JsType::kClass) {
+      candidates.push_back({v.name, {}, Kind::kConstructor, false});
+    }
+    // Methods: of an object literal, static methods of a class, methods of
+    // an instance of a known class.
+    if (const BindingInfo* info = b.InfoOf(v)) {
+      for (const KnownKey& key : info->keys) {
+        if (!key.on_instance && key.arity >= 0) {
+          candidates.push_back({v.name, key.name, Kind::kMethod, false});
+        }
+      }
+    }
+    if (v.binding == nullptr) {
+      continue;
+    }
+    if (const ClassData* cls = ClassOf(v.binding)) {
+      AddAccessors(t, v.name, cls->body->members, /*is_static=*/true, false,
+                   &candidates);
+      continue;
+    }
+    const auto* declarator =
+        v.binding->declaration != nullptr
+            ? v.binding->declaration->As<VariableDeclarator>()
+            : nullptr;
+    const Expression* init =
+        declarator != nullptr && declarator->target == v.binding->identifier
+            ? declarator->init
+            : nullptr;
+    if (init == nullptr) {
+      continue;
+    }
+    if (const auto* object = init->As<ObjectExpression>()) {
+      AddAccessors(t, v.name, object->properties, false, false, &candidates);
+    } else if (const auto* construct = init->As<NewExpression>()) {
+      const auto* callee = construct->callee->As<Identifier>();
+      const Binding* binding =
+          callee != nullptr ? b.scopes().BindingOf(callee) : nullptr;
+      if (const ClassData* cls =
+              binding != nullptr ? ClassOf(binding) : nullptr) {
+        AddAccessors(t, v.name, cls->body->members, /*is_static=*/false,
+                     /*on_prototype=*/true, &candidates);
+      }
+    }
+  }
+  if (candidates.empty()) {
+    return false;
+  }
+  const ReceiverCandidate& c = candidates[ctx.rng().Index(candidates.size())];
+  *target = JitTarget();
+  if (c.kind == Kind::kConstructor) {
+    target->name = c.object;
+    target->construct = true;
+    return true;
+  }
+  Expression* object = mk::Id(t, c.object);
+  Expression* function = nullptr;
+  if (c.kind == Kind::kMethod) {
+    function = IsIdentifierName(c.key)
+                   ? static_cast<Expression*>(mk::Member(t, object, c.key))
+                   : mk::Index(t, object, mk::Str(t, c.key));
+    target->method = c.key;
+  } else {
+    // Object.getOwnPropertyDescriptor(o, "k").get, with the prototype of o
+    // for an accessor of a class instance.
+    Expression* holder =
+        c.on_prototype
+            ? mk::CallMethod(t, mk::Id(t, "Object"), "getPrototypeOf", {object})
+            : object;
+    function = mk::Member(
+        t,
+        mk::CallMethod(t, mk::Id(t, "Object"), "getOwnPropertyDescriptor",
+                       {holder, mk::Str(t, c.key)}),
+        c.kind == Kind::kGetter ? "get" : "set");
+    target->max_args = c.kind == Kind::kGetter ? 0 : 1;
+  }
+  target->name = b.FreshName("jit");
+  target->receiver = c.object;
+  out->push_back(mk::Const(t, target->name, function));
+  // Not a plain function: a call without the receiver can throw.
+  ctx.Declare(target->name, JsType::kUnknown, /*is_constant=*/true);
+  return true;
 }
 
 REDLINE_TUNABLE(kIterableMaxLength, "generators.Iterable.max_length", 4, 1, 64,
@@ -86,7 +268,9 @@ namespace {
 // `{[Symbol.iterator]: function() { let i = 0; return {next: function() {
 // return {done: i >= n, value: i++}; }}; }}`: a custom iterable with a
 // counter (Fuzzilli's IteratorGenerator, CodeGenerators.swift:3550).
-Expression* CustomIterable(GenContext& ctx, int length) {
+// The hooks can be other callables that still run these functions, because
+// the user of the iterable is often not in a try statement.
+Expression* CustomIterable(GenContext& ctx, CodeGen& cg, int length) {
   Tree* t = ctx.tree();
   std::string_view counter = ctx.builder.FreshName("i");
   Expression* result = mk::Object(
@@ -96,10 +280,15 @@ Expression* CustomIterable(GenContext& ctx, int length) {
           mk::Prop(
               t, "value",
               mk::Update(t, UpdateOp::kIncrement, false, mk::Id(t, counter)))});
-  Expression* next = mk::Function(t, "", {}, {mk::Return(t, result)});
+  Expression* next =
+      cg.HookCallable(mk::Function(t, "", {}, {mk::Return(t, result)}),
+                      CodeGen::HookResult("next"), CodeGen::HookWork::kKeep);
   Expression* iterator = mk::Object(t, {mk::Prop(t, "next", next)});
-  Expression* method = mk::Function(
-      t, "", {}, {mk::Let(t, counter, mk::Num(t, 0)), mk::Return(t, iterator)});
+  Expression* method = cg.HookCallable(
+      mk::Function(
+          t, "", {},
+          {mk::Let(t, counter, mk::Num(t, 0)), mk::Return(t, iterator)}),
+      CodeGen::HookResult("iterator"), CodeGen::HookWork::kKeep);
   return mk::Object(
       t, {mk::Prop(t, mk::Member(t, mk::Id(t, "Symbol"), "iterator"), method,
                    /*computed=*/true)});
@@ -156,7 +345,7 @@ Expression* IterableSource(GenContext& ctx, CodeGen& cg) {
                       {});
     }
     case 7:
-      return CustomIterable(ctx, length);
+      return CustomIterable(ctx, cg, length);
     default:
       break;
   }
@@ -210,6 +399,10 @@ REDLINE_TUNABLE(kHotLoopGuardChance, "generators.HotLoop.guard_chance", 0.5, 0,
                 1,
                 "probability that the call is in a try block whose handler "
                 "ends the loop, so that an exception does not end the program");
+REDLINE_TUNABLE(kHotLoopReceiverChance, "generators.HotLoop.receiver_chance",
+                0.3, 0, 1,
+                "probability that the loop calls a method, accessor or class "
+                "constructor of a visible variable rather than a function");
 
 // Fuzzilli's ForceJITCompilationThroughLoopGenerator
 // (V8CommonProfile.swift:142-151). A loop calls an existing function many
@@ -218,18 +411,23 @@ REDLINE_TUNABLE(kHotLoopGuardChance, "generators.HotLoop.guard_chance", 0.5, 0,
 GEN(HotLoop) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
-  bool is_generator = false;
-  Identifier* f = ExistingOrNewFunction(ctx, cg, out, &is_generator);
-  if (f == nullptr) {
-    return false;
+  JitTarget jit;
+  if (!r.Chance(kHotLoopReceiverChance()) ||
+      !ReceiverJitTarget(ctx, out, &jit)) {
+    Identifier* f = ExistingOrNewFunction(ctx, cg, out, &jit.is_generator);
+    if (f == nullptr) {
+      return false;
+    }
+    jit.name = f->name;
   }
   std::string_view counter = ctx.builder.FreshName("i");
   GenContext loop = ctx.Inner(true, false);
   loop.Declare(counter, JsType::kNumber, true);
   CodeGen lcg(loop);
   // One call expression: each iteration evaluates the same arguments.
-  Expression* call = lcg.CallWithArguments(mk::Id(t, f->name));
-  if (is_generator) {
+  Expression* call =
+      jit.Call(t, lcg.CallWithArguments(mk::Id(t, jit.name))->arguments);
+  if (jit.is_generator) {
     // The call only makes the generator object. next() runs the body.
     call = mk::CallMethod(t, call, "next", {});
   }
@@ -282,7 +480,7 @@ std::vector<std::string_view> PatternKeys(GenContext& ctx, CodeGen& cg,
                                           const Expression* source, int count) {
   std::vector<std::string_view> known;
   if (auto* id = source->As<Identifier>()) {
-    if (const BindingInfo* info = ctx.builder.InfoOf(id->name)) {
+    if (const BindingInfo* info = ctx.InfoOf(id->name)) {
       for (const KnownKey& key : info->keys) {
         known.push_back(key.name);
       }
@@ -659,6 +857,207 @@ GEN(EvalCode) {
   return true;
 }
 
+REDLINE_TUNABLE(kRealmEvalMaxStatements, "generators.RealmEval.max_statements",
+                3, 1, 32, "most generated statements in the realm script");
+REDLINE_TUNABLE(kRealmEvalWrapFunctionChance,
+                "generators.RealmEval.wrap_function_chance", 0.4, 0, 1,
+                "probability to wrap the script in a parenthesized function");
+REDLINE_TUNABLE(kRealmEvalCallWrappedChance,
+                "generators.RealmEval.call_wrapped_chance", 0.8, 0, 1,
+                "probability to call the returned function when wrapped");
+REDLINE_TUNABLE(kRealmEvalNewRealmChance,
+                "generators.RealmEval.new_realm_chance", 0.25, 0, 1,
+                "probability to evaluate in a new realm at top level");
+REDLINE_TUNABLE(kRealmEvalReEvalChance, "generators.RealmEval.re_eval_chance",
+                0.4, 0, 1,
+                "probability to evaluate the same script string again");
+REDLINE_TUNABLE(kRealmEvalGcBeforeReEvalChance,
+                "generators.RealmEval.gc_before_re_eval_chance", 0.5, 0, 1,
+                "probability to call gc() before the second evaluation at top "
+                "level");
+REDLINE_TUNABLE(kRealmEvalLifecycleChance,
+                "generators.RealmEval.lifecycle_chance", 0.25, 0, 1,
+                "probability to run a secondary realm lifecycle method after "
+                "Realm.eval");
+REDLINE_TUNABLE(kRealmEvalSharedChance, "generators.RealmEval.shared_chance",
+                0.25, 0, 1,
+                "probability to store and read a value on Realm.shared");
+REDLINE_TUNABLE(kRealmEvalDetachOptChance,
+                "generators.RealmEval.detach_opt_chance", 0.5, 0, 1,
+                "probability to start concurrent optimization before detaching "
+                "a wrapped realm function");
+
+// Compiles and runs generated code with `Realm.eval` in `d8`.
+// `Realm.eval` runs the script compilation pipeline and the script cache.
+GEN(RealmEval) {
+  static thread_local bool in_realm_eval = false;
+  if (in_realm_eval) {
+    return false;
+  }
+  struct DepthGuard {
+    explicit DepthGuard(bool* flag) : flag_(flag) { *flag_ = true; }
+    ~DepthGuard() { *flag_ = false; }
+    bool* flag_;
+  } guard(&in_realm_eval);
+
+  Random& r = ctx.rng();
+  Tree* t = T(ctx);
+  const bool wrap_function = r.Chance(kRealmEvalWrapFunctionChance());
+  // Start a fresh script context with no outer bindings, syntax, or AST slot.
+  GenContext code(ctx.builder, ctx.generators, ctx.env);
+  code.syntax.in_function = wrap_function;
+  code.syntax.has_arguments = wrap_function;
+  code.depth = ctx.depth + 1;
+  code.max_depth = ctx.max_depth;
+  code.expr_depth = ctx.expr_depth;
+  code.natives = ctx.natives;
+
+  CodeGen ccg(code);
+  Statements body =
+      ccg.Body(code, 1 + r.SmallCount(kRealmEvalMaxStatements.AsInt() - 1));
+  if (body.empty()) {
+    return false;
+  }
+
+  fast::PrintOptions options;
+  options.pretty = false;
+  std::string source;
+  if (wrap_function) {
+    if (!code.visible.empty()) {
+      body.push_back(mk::Return(t, mk::Id(t, code.visible.front().name)));
+    }
+    FunctionExpression* fn = mk::Function(t, "", {}, std::move(body));
+    fn->parenthesized = true;
+    source = fast::Print(fn, options);
+  } else {
+    for (const Statement* statement : body) {
+      if (!source.empty()) {
+        source += ' ';
+      }
+      source += fast::Print(statement, options);
+    }
+  }
+
+  auto push_all = [&](const std::vector<Statement*>& stmts) {
+    out->insert(out->end(), stmts.begin(), stmts.end());
+  };
+  auto current_realm = [&]() {
+    return mk::CallMethod(t, mk::Id(t, "Realm"), "current", {});
+  };
+  // Create realms and call `gc()` only at top level.
+  const bool top_level =
+      ctx.depth == 0 && !ctx.syntax.in_loop && !ctx.syntax.in_function &&
+      !ctx.syntax.in_static_block && !ctx.syntax.in_class_field;
+  auto maybe_new_realm = [&](std::string_view* realm_var) -> Expression* {
+    if (top_level && r.Chance(kRealmEvalNewRealmChance())) {
+      std::string_view method =
+          r.Coin() ? "create" : "createAllowCrossRealmAccess";
+      push_all(
+          cg.DeclareGuarded(mk::CallMethod(t, mk::Id(t, "Realm"), method, {}),
+                            JsType::kNumber, "rl"));
+      std::string_view name = ctx.visible.front().name;
+      if (realm_var != nullptr) {
+        *realm_var = name;
+      }
+      return mk::Id(t, name);
+    }
+    return nullptr;
+  };
+
+  std::string_view src_name = ctx.builder.FreshName("src");
+  out->push_back(mk::Const(t, src_name, mk::Str(t, source)));
+  ctx.Declare(src_name, JsType::kString, true);
+
+  const double shared_chance = kRealmEvalSharedChance();
+  const bool use_shared = shared_chance > 0 && r.Chance(shared_chance);
+  if (use_shared) {
+    Statement* set_shared =
+        cg.Stmt(mk::Assign(t, mk::Member(t, mk::Id(t, "Realm"), "shared"),
+                           cg.Value(JsType::kUnknown, 1)));
+    out->push_back(mk::Try(t, {set_shared}, ctx.builder.FreshName("e"), {}));
+  }
+
+  std::string_view realm1_var;
+  Expression* realm1 = maybe_new_realm(&realm1_var);
+  if (realm1 == nullptr) {
+    realm1 = current_realm();
+  }
+  push_all(cg.DeclareGuarded(mk::CallMethod(t, mk::Id(t, "Realm"), "eval",
+                                            {realm1, mk::Id(t, src_name)}),
+                             JsType::kUnknown, "r"));
+  std::string_view res_name = ctx.visible.front().name;
+
+  if (wrap_function && r.Chance(kRealmEvalCallWrappedChance())) {
+    push_all(cg.DeclareGuarded(mk::Call(t, mk::Id(t, res_name), {}),
+                               JsType::kUnknown, "v"));
+  }
+
+  const double lifecycle_chance = kRealmEvalLifecycleChance();
+  if (lifecycle_chance > 0 && !realm1_var.empty() &&
+      r.Chance(lifecycle_chance)) {
+    if (r.Coin()) {
+      push_all(cg.DeclareGuarded(mk::CallMethod(t, mk::Id(t, "Realm"), "global",
+                                                {mk::Id(t, realm1_var)}),
+                                 JsType::kObject, "rg"));
+    }
+    // `ValidateRestrictedRealmIndex` refuses realm 0 and active realms, so
+    // lifecycle calls on a secondary realm keep the REPRL worker intact.
+    const std::string_view lifecycle_op =
+        r.Pick({"detachGlobal", "navigate", "navigateSameOrigin", "dispose"});
+    const bool opt_across_detach =
+        wrap_function && ctx.natives && r.Chance(kRealmEvalDetachOptChance());
+    if (opt_across_detach) {
+      Statements prep = {
+          cg.Stmt(mk::Native(t, "PrepareFunctionForOptimization",
+                             {mk::Id(t, res_name)})),
+          mk::Try(t, {cg.Stmt(mk::Call(t, mk::Id(t, res_name), {}))},
+                  ctx.builder.FreshName("e"), {}),
+          cg.Stmt(mk::Native(t, "OptimizeFunctionOnNextCall",
+                             {mk::Id(t, res_name), mk::Str(t, "concurrent")})),
+          mk::Try(t, {cg.Stmt(mk::Call(t, mk::Id(t, res_name), {}))},
+                  ctx.builder.FreshName("e"), {}),
+      };
+      Expression* is_fn =
+          mk::Binary(t, BinaryOp::kStrictEq,
+                     mk::Unary(t, UnaryOp::kTypeof, mk::Id(t, res_name)),
+                     mk::Str(t, "function"));
+      out->push_back(mk::If(t, is_fn, mk::Block(t, std::move(prep))));
+    }
+    Statement* lifecycle_stmt = cg.Stmt(mk::CallMethod(
+        t, mk::Id(t, "Realm"), lifecycle_op, {mk::Id(t, realm1_var)}));
+    out->push_back(
+        mk::Try(t, {lifecycle_stmt}, ctx.builder.FreshName("e"), {}));
+    if (opt_across_detach) {
+      out->push_back(cg.Stmt(mk::Native(t, "FinalizeOptimization", {})));
+    }
+    if (wrap_function) {
+      Statement* recall = cg.Stmt(mk::Call(t, mk::Id(t, res_name), {}));
+      out->push_back(mk::Try(t, {recall}, ctx.builder.FreshName("e"), {}));
+    }
+  }
+  if (use_shared) {
+    push_all(cg.DeclareGuarded(mk::Member(t, mk::Id(t, "Realm"), "shared"),
+                               JsType::kUnknown, "rs"));
+  }
+
+  if (r.Chance(kRealmEvalReEvalChance())) {
+    if (top_level && r.Chance(kRealmEvalGcBeforeReEvalChance())) {
+      Statement* gc_stmt = cg.Stmt(mk::Call(t, mk::Id(t, "gc"), {}));
+      out->push_back(mk::Try(t, {gc_stmt}, ctx.builder.FreshName("e"), {}));
+    }
+    Expression* realm2 = maybe_new_realm(nullptr);
+    if (realm2 == nullptr) {
+      realm2 = !realm1_var.empty() && r.Coin()
+                   ? static_cast<Expression*>(mk::Id(t, realm1_var))
+                   : current_realm();
+    }
+    Statement* eval2 = cg.Stmt(mk::CallMethod(t, mk::Id(t, "Realm"), "eval",
+                                              {realm2, mk::Id(t, src_name)}));
+    out->push_back(mk::Try(t, {eval2}, ctx.builder.FreshName("e"), {}));
+  }
+  return true;
+}
+
 REDLINE_TUNABLE(kBuiltinReassignMaxStatements,
                 "generators.BuiltinReassign.max_statements", 3, 0, 32,
                 "most generated statements that run while the global has its "
@@ -748,6 +1147,10 @@ void RegisterTypingGenerators(
       "{ const s = Intl; try { Intl = v; ... } catch {} finally { Intl = s; } "
       "}",
       0.4, kRecursive, GenBuiltinReassign);
+  add("RealmEval",
+      "const s = \"<generated code>\"; Realm.eval(realm, s) with optional "
+      "re-evaluation",
+      0.4, kRecursive, GenRealmEval);
 }
 
 }  // namespace redline

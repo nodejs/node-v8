@@ -486,14 +486,15 @@ FPUCondition FlagsConditionToConditionCmpFPU(bool* predicate,
     __ Dsubu(i.TempRegister(0), i.TempRegister(0),                             \
              Operand(i.TempRegister(1)));                                      \
     __ sll(i.TempRegister(1), i.TempRegister(1), 3);                           \
+    __ ExtractBits(i.TempRegister(3), i.InputRegister(2), zero_reg, size,      \
+                   sign_extend);                                               \
+    DCHECK_NE(i.TempRegister(3), i.OutputRegister(0));                         \
     __ sync();                                                                 \
     __ bind(&compareExchange);                                                 \
     __ load_linked(i.TempRegister(2), MemOperand(i.TempRegister(0), 0));       \
     __ ExtractBits(i.OutputRegister(0), i.TempRegister(2), i.TempRegister(1),  \
                    size, sign_extend);                                         \
-    __ ExtractBits(i.TempRegister(2), i.InputRegister(2), zero_reg, size,      \
-                   sign_extend);                                               \
-    __ BranchShort(&exit, ne, i.TempRegister(2),                               \
+    __ BranchShort(&exit, ne, i.TempRegister(3),                               \
                    Operand(i.OutputRegister(0)));                              \
     __ InsertBits(i.TempRegister(2), i.InputRegister(3), i.TempRegister(1),    \
                   size);                                                       \
@@ -791,7 +792,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         pc_offset = __ CallCFunction(func, num_gp_parameters, num_fp_parameters,
                                      set_isolate_data_slots, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -822,9 +823,15 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     case kArchJmp:
       AssembleArchJump(i.InputRpo(0));
       break;
-    case kArchBinarySearchSwitch:
-      AssembleArchBinarySearchSwitch(instr);
+    case kArchBinarySearchSwitch: {
+      UseScratchRegisterScope temps(masm());
+      Register scratch = temps.Acquire();
+      // The input register may contains dirty data in upper 32 bits, explicitly
+      // sign-extend it here.
+      __ sll(scratch, i.InputRegister(0), 0);
+      AssembleArchBinarySearchSwitch(scratch, instr);
       break;
+    }
     case kArchTableSwitch:
       AssembleArchTableSwitch(instr);
       break;
@@ -922,9 +929,18 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (mode > RecordWriteMode::kValueIsPointer) {
         __ JumpIfSmi(value, ool->exit());
       }
-      __ CheckPageFlag(object, scratch0,
-                       MemoryChunk::kPointersFromHereAreInterestingMask, ne,
-                       ool->entry());
+      if (mode == RecordWriteMode::kValueIsMap) {
+        // Maps are never allocated in the young generation, so storing a map
+        // never requires the generational barrier. The barrier is thus only
+        // needed while marking. Checking the marking flag instead of the page
+        // flags of the host object avoids jumping to the out-of-line code for
+        // each map store into an old object.
+        __ JumpIfMarking(ool->entry());
+      } else {
+        __ CheckPageFlag(object, scratch0,
+                         MemoryChunk::kPointersFromHereAreInterestingMask, ne,
+                         ool->entry());
+      }
       __ bind(ool->exit());
       break;
     }
@@ -1899,7 +1915,13 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
           __ ld_b(i.OutputSimd128Register(), MemOperand(fp, offset));
         }
       } else {
-        __ Ld(i.OutputRegister(0), MemOperand(fp, offset));
+        if (Is32BitOperand(instr->OutputAt(0))) {
+          // Like AssembleMove, use a sign-extending load for 32-bit slots so
+          // that the register keeps the mips64 sign-extension invariant.
+          __ Lw(i.OutputRegister(0), MemOperand(fp, offset));
+        } else {
+          __ Ld(i.OutputRegister(0), MemOperand(fp, offset));
+        }
       }
       break;
     }
@@ -4048,6 +4070,13 @@ void AssembleBranchToLabels(CodeGenerator* gen, MacroAssembler* masm,
     if (gen->ShouldApplyOffsetToStackCheck(instr, &offset)) {
       lhs_register = i.TempRegister(1);
       __ Dsubu(lhs_register, sp, offset);
+      // A negative difference means the subtraction underflowed: move zero
+      // into the result so that the unsigned comparison reports the overflow
+      // instead of the wrapped value.
+      UseScratchRegisterScope temps(masm);
+      Register borrow = temps.Acquire();
+      __ Slt(borrow, lhs_register, zero_reg);
+      __ Movn(lhs_register, zero_reg, borrow);
     }
     __ Branch(tlabel, cc, lhs_register, Operand(i.InputRegister(0)));
   } else if (instr->arch_opcode() == kMips64CmpS ||
@@ -4175,6 +4204,13 @@ void CodeGenerator::AssembleArchBoolean(Instruction* instr,
     if (ShouldApplyOffsetToStackCheck(instr, &offset)) {
       lhs_register = i.TempRegister(1);
       __ Dsubu(lhs_register, sp, offset);
+      // A negative difference means the subtraction underflowed: move zero
+      // into the result so that the unsigned comparison reports the overflow
+      // instead of the wrapped value.
+      UseScratchRegisterScope temps(masm());
+      Register borrow = temps.Acquire();
+      __ Slt(borrow, lhs_register, zero_reg);
+      __ Movn(lhs_register, zero_reg, borrow);
     }
     __ sltu(i.OutputRegister(), i.InputRegister(0), lhs_register);
     if (cc == ls) {
@@ -4200,23 +4236,6 @@ void CodeGenerator::AssembleArchConditionalTrap(Instruction* instr,
 void CodeGenerator::AssembleArchConditionalBranch(Instruction* instr,
                                                   BranchInfo* branch) {
   UNREACHABLE();
-}
-
-void CodeGenerator::AssembleArchBinarySearchSwitch(Instruction* instr) {
-  MipsOperandConverter i(this, instr);
-  Register input = i.InputRegister(0);
-  std::vector<std::pair<int32_t, Label*>> cases;
-  for (size_t index = 2; index < instr->InputCount(); index += 2) {
-    cases.push_back({i.InputInt32(index + 0), GetLabel(i.InputRpo(index + 1))});
-  }
-
-  UseScratchRegisterScope temps(masm());
-  Register scratch = temps.Acquire();
-  // The input register may contains dirty data in upper 32 bits, explicitly
-  // sign-extend it here.
-  __ sll(scratch, input, 0);
-  AssembleArchBinarySearchSwitchRange(scratch, i.InputRpo(1), cases.data(),
-                                      cases.data() + cases.size());
 }
 
 void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
@@ -4344,15 +4363,21 @@ void CodeGenerator::AssembleConstructFrame() {
     Label done;
 
     // If the frame is bigger than the stack, we throw the stack overflow
-    // exception unconditionally. Thereby we can avoid the integer overflow
-    // check in the condition code.
+    // exception unconditionally.
     if (stack_space < static_cast<size_t>(v8_flags.stack_size) * KB) {
       __ LoadStackLimit(kScratchReg,
                         MacroAssembler::StackLimitKind::kRealStackLimit);
       if (stack_space > 0) {
         __ Daddu(kScratchReg, kScratchReg, Operand(stack_space));
+        // A carry means that their sum wrapped: skip the comparison and fall
+        // through to the overflow handler.
+        Label carry;
+        __ Branch(&carry, lo, kScratchReg, Operand(stack_space));
+        __ Branch(&done, uge, sp, Operand(kScratchReg));
+        __ bind(&carry);
+      } else {
+        __ Branch(&done, uge, sp, Operand(kScratchReg));
       }
-      __ Branch(&done, uge, sp, Operand(kScratchReg));
     }
 
     if (is_js_to_wasm) {
@@ -4813,7 +4838,14 @@ void CodeGenerator::AssembleSwap(InstructionOperand* source,
       DCHECK(destination->IsStackSlot());
       MemOperand dst = g.ToMemOperand(destination);
       __ mov(temp, src);
-      __ Ld(src, dst);
+      // Like AssembleMove, never load a 32-bit stack slot into a Word32
+      // register with a 64-bit load: the slot's upper half may be dirty, and
+      // the mips64 backend evaluates Word32 compares at full register width.
+      if (Use32BitMove(source, destination)) {
+        __ Lw(src, dst);
+      } else {
+        __ Ld(src, dst);
+      }
       __ Sd(temp, dst);
     }
   } else if (source->IsStackSlot()) {

@@ -159,19 +159,11 @@ Tagged<Object> ObjectLookupAccessor(Isolate* isolate,
       case LookupIterator::DATA:
       case LookupIterator::NOT_FOUND:
         return ReadOnlyRoots(isolate).undefined_value();
-      case LookupIterator::MODULE_NAMESPACE: {
-        // We need to trigger evaluation due to [[GetOwnProperty]].
-        // https://tc39.es/ecma262/#sec-object.prototype.__lookupGetter__
-        // https://tc39.es/ecma262/#sec-object.prototype.__lookupSetter__
-        if (JSDeferredModuleNamespace::TriggersEvaluation(&it)) {
-          DirectHandle<JSDeferredModuleNamespace> holder =
-              it.GetHolder<JSDeferredModuleNamespace>();
-          JSDeferredModuleNamespace::EvaluateModuleSync(isolate, holder);
-          RETURN_FAILURE_IF_EXCEPTION(isolate);
-          return ReadOnlyRoots(isolate).undefined_value();
+      case LookupIterator::MODULE_NAMESPACE:
+        if (!JSModuleNamespace::CheckGetOwnProperty(&it)) {
+          return ReadOnlyRoots(isolate).exception();
         }
         continue;
-      }
       case LookupIterator::ACCESSOR: {
         DirectHandle<Object> maybe_pair = it.GetAccessors();
         if (IsAccessorPair(*maybe_pair)) {
@@ -182,6 +174,10 @@ Tagged<Object> ObjectLookupAccessor(Isolate* isolate,
               isolate, holder_realm, Cast<AccessorPair>(maybe_pair), component);
         }
         DCHECK(IsAccessorInfo(*maybe_pair));
+        DCHECK_IMPLIES(
+            IsJSModuleNamespace(*it.GetHolder<Object>()),
+            *maybe_pair ==
+                *isolate->factory()->module_namespace_property_accessor());
         return ReadOnlyRoots(isolate).undefined_value();
       }
     }
@@ -352,7 +348,7 @@ BUILTIN(ObjectGetOwnPropertyDescriptors) {
   DirectHandle<JSObject> descriptors =
       isolate->factory()->NewJSObject(isolate->object_function());
 
-  uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   for (uint32_t i = 0; i < keys_len; ++i) {
     DirectHandle<Name> key(Cast<Name>(keys->get(i)), isolate);
     PropertyDescriptor descriptor;

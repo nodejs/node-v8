@@ -23,6 +23,7 @@ class Zone;
 
 namespace v8::internal::wasm {
 
+class FunctionBodyHints;
 class WasmDetectedFeatures;
 class WasmEnabledFeatures;
 struct WasmModule;  // forward declaration of module interface.
@@ -41,9 +42,49 @@ struct FunctionBody {
 
 enum class LoadTransformationKind : uint8_t { kSplat, kExtend, kZeroExtend };
 
+// Reusable zone-backed scratch buffers shared across sequential
+// {ValidateFunctionBody} calls on a single thread. Callers must pass the same
+// {Zone*} while buffers are retained and reset the zone through
+// {MaybeResetZone} so the scratch pointers never dangle.
+class V8_EXPORT_PRIVATE ValidationScratch {
+ public:
+  // Resets both {this} and {zone} when {zone->allocation_size()} exceeds
+  // {max_retained_zone_size}.
+  void MaybeResetZone(Zone* zone, size_t max_retained_zone_size = 64 * KB);
+
+ private:
+  void Reset() {
+    stack_begin_ = nullptr;
+    stack_capacity_end_ = nullptr;
+    control_begin_ = nullptr;
+    control_capacity_end_ = nullptr;
+#ifdef DEBUG
+    zone_ = nullptr;
+    value_size_ = 0;
+    control_size_ = 0;
+#endif
+  }
+
+  void* stack_begin_ = nullptr;
+  void* stack_capacity_end_ = nullptr;
+  void* control_begin_ = nullptr;
+  void* control_capacity_end_ = nullptr;
+#ifdef DEBUG
+  const Zone* zone_ = nullptr;
+  size_t value_size_ = 0;
+  size_t control_size_ = 0;
+#endif
+
+  friend V8_EXPORT_PRIVATE DecodeResult ValidateFunctionBody(
+      Zone*, WasmEnabledFeatures, const WasmModule*, WasmDetectedFeatures*,
+      const FunctionBody&, FunctionBodyHints*, ValidationScratch*);
+};
+
 V8_EXPORT_PRIVATE DecodeResult ValidateFunctionBody(
     Zone* zone, WasmEnabledFeatures enabled, const WasmModule* module,
-    WasmDetectedFeatures* detected, const FunctionBody& body);
+    WasmDetectedFeatures* detected, const FunctionBody& body,
+    FunctionBodyHints* hints_out = nullptr,
+    ValidationScratch* scratch = nullptr);
 
 struct BodyLocalDecls {
   // The size of the encoded declarations.
@@ -66,8 +107,7 @@ V8_EXPORT_PRIVATE bool ValidateAndDecodeLocalDeclsForTesting(
     Zone* zone);
 
 V8_EXPORT_PRIVATE BitVector* AnalyzeLoopAssignmentForTesting(
-    Zone* zone, uint32_t num_locals, const uint8_t* start, const uint8_t* end,
-    bool* loop_is_innermost);
+    Zone* zone, uint32_t num_locals, const uint8_t* start, const uint8_t* end);
 
 // Computes the length of the opcode at the given address.
 V8_EXPORT_PRIVATE unsigned OpcodeLength(const uint8_t* pc, const uint8_t* end);

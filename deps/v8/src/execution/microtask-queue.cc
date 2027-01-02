@@ -10,6 +10,7 @@
 
 #include "include/cppgc/allocation.h"
 #include "include/cppgc/visitor.h"
+#include "include/v8-context.h"
 #include "include/v8-cppgc.h"
 #include "src/api/api-inl.h"
 #include "src/base/logging.h"
@@ -36,6 +37,8 @@ const size_t MicrotaskQueue::kSizeOffset = OFFSET_OF(MicrotaskQueue, size_);
 const size_t MicrotaskQueue::kStartOffset = OFFSET_OF(MicrotaskQueue, start_);
 const size_t MicrotaskQueue::kFinishedMicrotaskCountOffset =
     OFFSET_OF(MicrotaskQueue, finished_microtask_count_);
+const size_t MicrotaskQueue::kIsRunningMicrotasksOffset =
+    OFFSET_OF(MicrotaskQueue, is_running_microtasks_);
 
 const intptr_t MicrotaskQueue::kMinimumCapacity = 8;
 
@@ -44,7 +47,7 @@ void MicrotaskQueue::SetUpDefaultMicrotaskQueue(Isolate* isolate) {
   DCHECK_NULL(isolate->default_microtask_queue());
 
   cppgc::AllocationHandle& handle =
-      isolate->heap()->cpp_heap()->GetAllocationHandle();
+      isolate->heap()->v8_cpp_heap()->GetAllocationHandle();
   MicrotaskQueue* microtask_queue =
       cppgc::MakeGarbageCollected<MicrotaskQueue>(handle);
   isolate->RegisterMicrotaskQueue(microtask_queue);
@@ -56,7 +59,7 @@ MicrotaskQueue* MicrotaskQueue::New(Isolate* isolate) {
   DCHECK_NOT_NULL(isolate->default_microtask_queue());
 
   cppgc::AllocationHandle& handle =
-      isolate->heap()->cpp_heap()->GetAllocationHandle();
+      isolate->heap()->v8_cpp_heap()->GetAllocationHandle();
   MicrotaskQueue* microtask_queue =
       cppgc::MakeGarbageCollected<MicrotaskQueue>(handle);
 
@@ -229,6 +232,24 @@ MicrotaskAttribution ExtractMicrotaskAttribution(Tagged<Microtask> task) {
   return attr;
 }
 
+// Returns the owning NativeContext for Promise/async microtasks that must run
+// on their NativeContext's queue, or null for CallableTask/CallbackTask.
+Tagged<NativeContext> TryGetContextBoundMicrotaskNativeContext(
+    Tagged<Microtask> task) {
+  if (Tagged<PromiseReactionJobTask> reaction; TryCast(task, &reaction)) {
+    return reaction->context()->native_context();
+  }
+  if (Tagged<PromiseResolveThenableJobTask> thenable;
+      TryCast(task, &thenable)) {
+    return thenable->context()->native_context();
+  }
+  if (Tagged<AsyncResumeTask> resume; TryCast(task, &resume)) {
+    return resume->generator()->context()->native_context();
+  }
+  DCHECK(IsCallableTask(task) || IsCallbackTask(task));
+  return Tagged<NativeContext>();
+}
+
 }  // namespace
 
 int MicrotaskQueue::RunMicrotasks(Isolate* isolate) {
@@ -259,6 +280,11 @@ int MicrotaskQueue::RunMicrotasks(Isolate* isolate) {
 
   int processed_microtask_count;
   {
+    // Microtasks run asynchronously after the JS call stack or embedder scope
+    // that triggers the checkpoint, so establish an empty-context barrier to
+    // prevent outer JS frames and enclosing BackupIncumbentScopes from bleeding
+    // into GetIncumbentContext() during microtask execution.
+    v8::Context::BackupIncumbentScope incumbent_barrier(isolate, {});
     HandleScopeImplementer::EnteredContextRewindScope rewind_scope(
         isolate->handle_scope_implementer());
     TRACE_EVENT_BEGIN("v8.execute", "RunMicrotasks");
@@ -345,6 +371,27 @@ void MicrotaskQueue::ClearMicrotasks() {
   capacity_ = 0;
   size_ = 0;
   start_ = 0;
+}
+
+void MicrotaskQueue::MoveMicrotasksForContext(
+    Tagged<NativeContext> native_context, MicrotaskQueue* target) {
+  DisallowGarbageCollection no_gc;
+  DCHECK(!IsRunningMicrotasks());
+  DCHECK_NOT_NULL(target);
+  if (size_ == 0 || target == this) return;
+
+  intptr_t write_index = 0;
+  for (intptr_t i = 0; i < size_; ++i) {
+    Address raw_task = ring_buffer_[(start_ + i) % capacity_];
+    Tagged<Microtask> task = Cast<Microtask>(Tagged<Object>(raw_task));
+    if (TryGetContextBoundMicrotaskNativeContext(task) == native_context) {
+      target->EnqueueMicrotask(task);
+    } else {
+      ring_buffer_[(start_ + write_index) % capacity_] = raw_task;
+      ++write_index;
+    }
+  }
+  size_ = write_index;
 }
 
 void MicrotaskQueue::AddMicrotasksCompletedCallback(

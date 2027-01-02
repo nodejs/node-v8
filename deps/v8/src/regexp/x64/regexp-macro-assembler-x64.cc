@@ -1201,9 +1201,10 @@ bool RegExpMacroAssemblerX64::SkipUntilOneOfMaskedUseSimd(int advance_by) {
   return v8_flags.regexp_simd && advance_by * char_size() == 1;
 }
 
-bool RegExpMacroAssemblerX64::SkipUntilOneOfMasked3UseSimd(
-    const SkipUntilOneOfMasked3Args& args) {
-  return v8_flags.regexp_simd && char_size() == 1 &&
+bool RegExpMacroAssemblerX64::SkipUntilOneOfMasked3UseSimd(int advance_by) {
+  // SIMD scans every byte at stride 1; a multi-position Boyer-Moore union table
+  // (advance_by > 1) only inflates false positives without increasing stride.
+  return v8_flags.regexp_simd && char_size() == 1 && advance_by == 1 &&
          CpuFeatures::IsSupported(SSSE3);
 }
 
@@ -1222,7 +1223,7 @@ void RegExpMacroAssemblerX64::SkipUntilOneOfMasked3(
   // bc6  64  AND_CHECK_4_CHARS
   // bc7  74  AND_CHECK_NOT_4_CHARS
 
-  if (!SkipUntilOneOfMasked3UseSimd(args)) {
+  if (!SkipUntilOneOfMasked3UseSimd(args.bc0_advance_by)) {
     // If we cannot optimize the entire sequence, fall back to the generic
     // implementation. Note we may still use simd to optimize a subsequence
     // there.
@@ -1665,7 +1666,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerX64::GetCode(
 
     // The stack guard call clobbered all registers. Reload the parameter
     // registers used below for the input position setup.
-    __ movq(kCArgRegs[1], Operand(rbp, kStartIndexOffset));
+    __ movl(kCArgRegs[1], Operand(rbp, kStartIndexOffset));
     __ movq(kCArgRegs[2], Operand(rbp, kInputStartOffset));
     __ movq(kCArgRegs[3], Operand(rbp, kInputEndOffset));
 
@@ -1687,7 +1688,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerX64::GetCode(
   // against the frame slot it was spilled to at entry and trap on mismatch.
   {
     Label live_ok, live_bad;
-    __ cmpq(kCArgRegs[1], Operand(rbp, kStartIndexOffset));
+    __ cmpl(kCArgRegs[1], Operand(rbp, kStartIndexOffset));
     __ j(not_equal, &live_bad, Label::kNear);
     __ cmpq(kCArgRegs[2], Operand(rbp, kInputStartOffset));
     __ j(not_equal, &live_bad, Label::kNear);
@@ -1698,7 +1699,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerX64::GetCode(
     __ bind(&live_ok);
   }
 #endif
-  __ movq(rax, kCArgRegs[1]);
+  __ movl(rax, kCArgRegs[1]);
   __ movq(rsi, kCArgRegs[3]);
   __ movq(rdi, kCArgRegs[2]);
   __ subq(rdi, rsi);
@@ -1781,7 +1782,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerX64::GetCode(
     __ bind(&success_label_);
     if (num_saved_registers_ > 0) {
       // copy captures to output
-      __ movq(rdx, Operand(rbp, kStartIndexOffset));
+      __ movl(rdx, Operand(rbp, kStartIndexOffset));
       __ movq(rbx, Operand(rbp, kRegisterOutputOffset));
       __ movq(rcx, Operand(rbp, kInputEndOffset));
       __ subq(rcx, Operand(rbp, kInputStartOffset));

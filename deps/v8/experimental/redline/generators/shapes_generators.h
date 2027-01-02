@@ -24,9 +24,31 @@ struct ShapesGenerator {
   bool (*fn)(GenContext& ctx, CodeGen& cg, std::vector<fast::Statement*>* out);
 };
 
-// Generators for program shapes that Fuzzilli makes and the other generators
-// do not make. They make imitations of values, literal factories, number
-// chains, control flow shapes, well-known symbol hooks and iterator chains.
+// Generators for program shapes that the other generators do not make. Most
+// of these shapes come from Fuzzilli. They make imitations of values, literal
+// factories, number chains, control flow shapes, well-known symbol hooks and
+// iterator chains. These generators are not from Fuzzilli:
+// - ObjectFlow makes object flows in an optimized function.
+// - CalleeInlining calls a callee with captured local variables and little
+//   feedback from a function that the program optimizes.
+// - SharedCallee makes one callee that several callers share, with values of
+//   different kinds.
+// - LoopCarriedValues makes values that live across nested loops of an
+//   optimized function.
+// - KeyedIc runs keyed accesses with mixed receivers, keys, and hooks.
+// - `ValuePredicates` applies built-in predicates, conversions, and type
+//   guards to varied value families and consumes the results.
+// - SharedPropertyFeedback warms a property access on distinct maps with one
+//   layout. It pairs it with a contrasting receiver via a helper or
+//   reassignment.
+// - LoopDeoptValues puts a short counted loop with logical and numeric
+//   operations in an optimized function, and sinks results before side effects.
+// - IndirectCallDispatch makes reflective calls through `Function.prototype`,
+//   with optional own-method shadowing in an optimized wrapper.
+// - HigherOrderWrapper calls small producer functions through a wrapper,
+//   then sends values of different kinds to one consumer.
+// - AsyncControlFlow makes a named `async` function or `async` generator
+//   with loops, branches or guarded blocks and suspension points.
 std::vector<ShapesGenerator> ShapesGenerators();
 
 // Fuzzilli's program templates (V8CommonProfile.swift, ProgramTemplates.swift)

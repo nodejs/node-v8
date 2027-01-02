@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <iterator>
 #include <memory>
 
 #include "src/api/api-inl.h"
@@ -389,7 +390,7 @@ class ParsingTest : public TestWithContextAndZone {
     ParserFlag* generated_flags = nullptr;
     if (flags == nullptr) {
       flags = default_flags;
-      flags_len = arraysize(default_flags);
+      flags_len = std::size(default_flags);
       if (always_true_flags != nullptr || always_false_flags != nullptr) {
         // Remove always_true/false_flags from default_flags (if present).
         CHECK((always_true_flags != nullptr) == (always_true_len > 0));
@@ -505,6 +506,35 @@ class ParsingTest : public TestWithContextAndZone {
     CHECK_EQ(input.assigned, var->maybe_assigned() == i::kMaybeAssigned);
   }
 };
+
+TEST_F(ParsingTest, ArrayLiteralScannerRuns) {
+  const char* contexts[][2] = {{"", ";"},
+                               {"function f() {", ";}"},
+                               {"function f() { 'use strict';", ";}"},
+                               {nullptr, nullptr}};
+  const char* valid[] = {"[x,0,null,999999999999999,1]",
+                         "[...x,0,null,1]",
+                         "[,0,null,,1]",
+                         "[x,0,null,1e2,2]",
+                         "[x,0,null,1/*x*/,2]",
+                         "[x,0,null,1_000,2]",
+                         "[x,0,null,1n,2]",
+                         "[x,0,null,1000000000000000,2]",
+                         nullptr};
+  RunParserSyncTest(contexts, valid, kSuccess);
+  const char* invalid[] = {"[x,0,null,y] = []",
+                           "([x,0,null,y]) => 0",
+                           "for ([x,0,null,y] of []) {}",
+                           "[...x,0,null,y] = []",
+                           "([x,null,0,y]) => 0",
+                           "let [x,0,null,y] = []",
+                           "function g([x,0,null,y]) {}",
+                           "try {} catch ([x,0,null,y]) {}",
+                           "[x,0,null,1e+,2]",
+                           "[x,0,null,1foo,2]",
+                           nullptr};
+  RunParserSyncTest(contexts, invalid, kError);
+}
 
 TEST_F(ParsingTest, AutoSemicolonToken) {
   for (int i = 0; i < Token::kNumTokens; i++) {
@@ -970,7 +1000,7 @@ TEST_F(ParsingTest, ScanKeywords) {
     }
     // Adding characters will make keyword matching fail.
     static const char chars_to_append[] = {'z', '0', '_'};
-    for (int j = 0; j < static_cast<int>(arraysize(chars_to_append)); ++j) {
+    for (int j = 0; j < static_cast<int>(std::size(chars_to_append)); ++j) {
       i::MemMove(buffer, keyword, length);
       buffer[length] = chars_to_append[j];
       auto stream = i::ScannerStream::ForTesting(buffer, length + 1);
@@ -1405,8 +1435,8 @@ TEST_F(ParsingTest, ScopeUsesArgumentsSuperThis) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned j = 0; j < arraysize(surroundings); ++j) {
-    for (unsigned i = 0; i < arraysize(source_data); ++i) {
+  for (unsigned j = 0; j < std::size(surroundings); ++j) {
+    for (unsigned i = 0; i < std::size(source_data); ++i) {
       // Super property is only allowed in constructor and method.
       if (((source_data[i].expected & SUPER_PROPERTY) ||
            (source_data[i].expected == NONE)) &&
@@ -1932,7 +1962,7 @@ TEST_F(ParsingTest, ParserSync) {
   TestParserSync("0b1011", nullptr, 0);
 
   static const ParserFlag flags3[] = {kAllowNatives};
-  TestParserSync("%DebugPrint(123)", flags3, arraysize(flags3));
+  TestParserSync("%DebugPrint(123)", flags3, std::size(flags3));
 }
 
 TEST_F(ParsingTest, StrictOctal) {
@@ -3429,6 +3459,8 @@ TEST_F(ParsingTest, InnerAssignment) {
       {"'use strict'; { const x = 1; }; x = 0;", true, false, false},
       {"'use strict'; { function x() {} }; x = 0;", true, false, false},
       {"with ({}) { x = 1; }", true, true, false},
+      {"x; x = 1;", true, false, false},
+      {"with ({}) { x; x = 1; }", true, true, false},
       {"eval('');", true, false, false},
       {"'use strict'; { let y; eval('') }", true, false, false},
       {"function h() { x = 0; }", true, false, false},
@@ -3492,10 +3524,10 @@ TEST_F(ParsingTest, InnerAssignment) {
   int prefix_len = Utf8LengthHelper(prefix);
   int midfix_len = Utf8LengthHelper(midfix);
   int suffix_len = Utf8LengthHelper(suffix);
-  for (unsigned i = 0; i < arraysize(outers); ++i) {
+  for (unsigned i = 0; i < std::size(outers); ++i) {
     const char* outer = outers[i].source;
     int outer_len = Utf8LengthHelper(outer);
-    for (unsigned j = 0; j < arraysize(inners); ++j) {
+    for (unsigned j = 0; j < std::size(inners); ++j) {
       for (unsigned lazy = 0; lazy < 2; ++lazy) {
         if (outers[i].strict && inners[j].with) continue;
         const char* inner = inners[j].source;
@@ -3552,6 +3584,58 @@ TEST_F(ParsingTest, InnerAssignment) {
               (is_maybe_assigned && inners[j].allow_error_in_inner_function));
       }
     }
+  }
+}
+
+TEST_F(ParsingTest, ArrowParameterInitializerPositionIsStable) {
+  i::Isolate* isolate = i_isolate();
+  const char* sources[] = {
+      "(x = 1/**/) => x",         "(x = (1)/**/) => x",
+      "(x = 1/**/, y) => x",      "(x/**/, y = 1) => x",
+      "(x = 1/**/, ) => x",       "({x}/**/) => x",
+      "({x} = o/**/) => x",       "([x] = a/**/) => x",
+      "(...x/**/) => x",          "(...[x]/**/) => x",
+      "async (x = 1/**/) => x",   "async (x = (1)/**/, ) => x",
+      "async ({x} = o/**/) => x", "async ([x] = a/**/) => x",
+      "async (...[x]/**/) => x",
+  };
+  for (const char* source : sources) {
+    SCOPED_TRACE(source);
+    int expected_pos = static_cast<int>(strchr(source, '/') - source);
+    auto check_position = [&](i::ParseInfo& info, i::Scope* scope) {
+      const i::AstRawString* name =
+          info.ast_value_factory()->GetOneByteString("x");
+      i::Variable* x = scope->LookupForTesting(name);
+      ASSERT_NE(nullptr, x);
+      EXPECT_EQ(expected_pos, x->initializer_position());
+    };
+
+    // Full script parse: arrow parameters are parsed via the cover grammar.
+    {
+      i::DirectHandle<i::String> text =
+          isolate->factory()->InternalizeUtf8String(source);
+      i::Handle<i::Script> script = isolate->factory()->NewScript(text);
+      auto flags =
+          i::UnoptimizedCompileFlags::ForScriptCompile(isolate, *script);
+      flags.set_allow_lazy_parsing(false);
+      i::UnoptimizedCompileState state;
+      i::ReusableUnoptimizedCompileState reusable_state(isolate);
+      i::ParseInfo info(isolate, flags, &state, &reusable_state);
+      CHECK_PARSE_PROGRAM(&info, script, isolate);
+      check_position(info, info.literal()->scope()->inner_scope());
+    }
+
+    // Function reparse: arrow parameters are parsed via ParseFormalParameter.
+    v8::Local<v8::Value> value = RunJS(source);
+    auto function = i::Cast<i::JSFunction>(v8::Utils::OpenDirectHandle(*value));
+    i::Handle<i::SharedFunctionInfo> shared(function->shared(), isolate);
+    auto flags =
+        i::UnoptimizedCompileFlags::ForFunctionCompile(isolate, *shared);
+    i::UnoptimizedCompileState state;
+    i::ReusableUnoptimizedCompileState reusable_state(isolate);
+    i::ParseInfo info(isolate, flags, &state, &reusable_state);
+    CHECK_PARSE_FUNCTION(&info, shared, isolate);
+    check_position(info, info.literal()->scope());
   }
 }
 
@@ -3633,7 +3717,7 @@ TEST_F(ParsingTest, MaybeAssignedParameters) {
 
   const char* suffix = "; f";
 
-  for (unsigned i = 0; i < arraysize(tests); ++i) {
+  for (unsigned i = 0; i < std::size(tests); ++i) {
     bool assigned = tests[i].arg_assigned;
     const char* source = tests[i].source;
     for (unsigned allow_lazy = 0; allow_lazy < 2; ++allow_lazy) {
@@ -4150,7 +4234,7 @@ TEST_F(ParsingTest, MaybeAssignedInsideLoop) {
       {true, "do { function foo() {return j} } while (j)", top},
   };
 
-  for (unsigned i = 0; i < arraysize(module_and_script_tests); ++i) {
+  for (unsigned i = 0; i < std::size(module_and_script_tests); ++i) {
     Input input = module_and_script_tests[i];
     for (unsigned module = 0; module <= 1; ++module) {
       for (unsigned allow_lazy_parsing = 0; allow_lazy_parsing <= 1;
@@ -4161,7 +4245,7 @@ TEST_F(ParsingTest, MaybeAssignedInsideLoop) {
     }
   }
 
-  for (unsigned i = 0; i < arraysize(script_only_tests); ++i) {
+  for (unsigned i = 0; i < std::size(script_only_tests); ++i) {
     Input input = script_only_tests[i];
     for (unsigned allow_lazy_parsing = 0; allow_lazy_parsing <= 1;
          ++allow_lazy_parsing) {
@@ -4209,8 +4293,8 @@ TEST_F(ParsingTest, MaybeAssignedTopLevel) {
       "{ async function foo() {}; }; ",
   };
 
-  for (unsigned i = 0; i < arraysize(prefixes); ++i) {
-    for (unsigned j = 0; j < arraysize(module_and_script_tests); ++j) {
+  for (unsigned i = 0; i < std::size(prefixes); ++i) {
+    for (unsigned j = 0; j < std::size(module_and_script_tests); ++j) {
       std::string source(prefixes[i]);
       source += module_and_script_tests[j];
       std::vector<unsigned> top;
@@ -4224,8 +4308,8 @@ TEST_F(ParsingTest, MaybeAssignedTopLevel) {
     }
   }
 
-  for (unsigned i = 0; i < arraysize(prefixes); ++i) {
-    for (unsigned j = 0; j < arraysize(script_only_tests); ++j) {
+  for (unsigned i = 0; i < std::size(prefixes); ++i) {
+    for (unsigned j = 0; j < std::size(script_only_tests); ++j) {
       std::string source(prefixes[i]);
       source += script_only_tests[j];
       std::vector<unsigned> top;
@@ -4463,7 +4547,7 @@ TEST_F(ParsingTest, ErrorsArrowFunctions) {
   // The test is quite slow, so run it with a reduced set of flags.
   static const ParserFlag flags[] = {kAllowLazy};
   RunParserSyncTest(context_data, statement_data, kError, flags,
-                    arraysize(flags));
+                    std::size(flags));
 
   // In a context where a concise arrow body is parsed with [~In] variant,
   // ensure that an error is reported in both full parser and preparser.
@@ -4471,7 +4555,7 @@ TEST_F(ParsingTest, ErrorsArrowFunctions) {
                                         {nullptr, nullptr}};
   const char* loop_expr_data[] = {"f => 'key' in {}", nullptr};
   RunParserSyncTest(loop_context_data, loop_expr_data, kError, flags,
-                    arraysize(flags));
+                    std::size(flags));
 }
 
 TEST_F(ParsingTest, NoErrorsArrowFunctions) {
@@ -4559,7 +4643,7 @@ TEST_F(ParsingTest, NoErrorsArrowFunctions) {
                                         {nullptr, nullptr}};
   const char* loop_expr_data[] = {"f => ('key' in {})", nullptr};
   RunParserSyncTest(loop_context_data, loop_expr_data, kSuccess, flags,
-                    arraysize(flags));
+                    std::size(flags));
 }
 
 TEST_F(ParsingTest, ArrowFunctionsSloppyParameterNames) {
@@ -4940,7 +5024,7 @@ TEST_F(ParsingTest, BasicImportAttributesParsing) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned i = 0; i < arraysize(kSources); ++i) {
+  for (unsigned i = 0; i < std::size(kSources); ++i) {
     i::DirectHandle<i::String> source =
         factory->NewStringFromAsciiChecked(kSources[i]);
 
@@ -5004,7 +5088,7 @@ TEST_F(ParsingTest, ImportAttributesParsingErrors) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned i = 0; i < arraysize(kErrorSources); ++i) {
+  for (unsigned i = 0; i < std::size(kErrorSources); ++i) {
     i::DirectHandle<i::String> source =
         factory->NewStringFromAsciiChecked(kErrorSources[i]);
 
@@ -8152,7 +8236,7 @@ TEST_F(ParsingTest, BasicImportExportParsing) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned i = 0; i < arraysize(kSources); ++i) {
+  for (unsigned i = 0; i < std::size(kSources); ++i) {
     i::DirectHandle<i::String> source =
         factory->NewStringFromAsciiChecked(kSources[i]);
 
@@ -8204,7 +8288,7 @@ TEST_F(ParsingTest, NamespaceExportParsing) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned i = 0; i < arraysize(kSources); ++i) {
+  for (unsigned i = 0; i < std::size(kSources); ++i) {
     i::DirectHandle<i::String> source =
         factory->NewStringFromAsciiChecked(kSources[i]);
     i::Handle<i::Script> script = factory->NewScript(source);
@@ -8298,7 +8382,7 @@ TEST_F(ParsingTest, ImportExportParsingErrors) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned i = 0; i < arraysize(kErrorSources); ++i) {
+  for (unsigned i = 0; i < std::size(kErrorSources); ++i) {
     i::DirectHandle<i::String> source =
         factory->NewStringFromAsciiChecked(kErrorSources[i]);
 
@@ -8335,7 +8419,7 @@ TEST_F(ParsingTest, ModuleTopLevelFunctionDecl) {
   isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
                                         128 * 1024);
 
-  for (unsigned i = 0; i < arraysize(kErrorSources); ++i) {
+  for (unsigned i = 0; i < std::size(kErrorSources); ++i) {
     i::DirectHandle<i::String> source =
         factory->NewStringFromAsciiChecked(kErrorSources[i]);
 
@@ -9868,7 +9952,7 @@ TEST_F(ParsingTest, ObjectRestNegativeTestSlow) {
   // The test is quite slow, so run it with a reduced set of flags.
   static const ParserFlag flags[] = {kAllowLazy};
   RunParserSyncTest(context_data, statement_data, kError, nullptr, 0, flags,
-                    arraysize(flags));
+                    std::size(flags));
 }
 
 TEST_F(ParsingTest, DestructuringAssignmentPositiveTests) {
@@ -12384,12 +12468,12 @@ TEST_F(ParsingTest, NoPessimisticContextAllocation) {
        false},
   };
 
-  for (unsigned inner_ix = 0; inner_ix < arraysize(inner_functions);
+  for (unsigned inner_ix = 0; inner_ix < std::size(inner_functions);
        ++inner_ix) {
     const char* inner_function = inner_functions[inner_ix];
     int inner_function_len = Utf8LengthHelper(inner_function) - 4;
 
-    for (unsigned i = 0; i < arraysize(inners); ++i) {
+    for (unsigned i = 0; i < std::size(inners); ++i) {
       int params_len = Utf8LengthHelper(inners[i].params);
       int source_len = Utf8LengthHelper(inners[i].source);
       int len = prefix_len + inner_function_len + params_len + source_len +
@@ -12585,7 +12669,7 @@ TEST_F(ParsingTest, ForAwaitOf) {
   //              (https://bugs.chromium.org/p/v8/issues/detail?id=2728)
   // RunParserSyncTest(context_data2, var_data, kError, nullptr, 0,
   // always_flags,
-  //                   arraysize(always_flags));
+  //                   std::size(always_flags));
 
   RunParserSyncTest(context_data, lexical_data, kSuccess);
   RunParserSyncTest(context_data2, lexical_data, kSuccess);
@@ -13310,6 +13394,129 @@ TEST_F(ParsingTest, LogicalAssignmentDestructuringErrors) {
   // clang-format on
 
   RunParserSyncTest(context_data, error_data, kError);
+}
+
+TEST_F(ParsingTest, SkipFunctionPendingErrorResetsPrivateNameTail) {
+  i::Isolate* isolate = i_isolate();
+  i::HandleScope scope(isolate);
+  // `m(a)` is lazily preparsed inside class C's body before `#x;` is declared.
+  // `this.#x` appends a preparser_zone_-allocated unresolved private name proxy
+  // to C's ClassScope, and `break;` triggers a PreParser pending error.
+  // SkipFunction must unwind C's unresolved private name tail and reset m's
+  // function scope before preparser_zone_ can be reset.
+  const char* src =
+      "class C {"
+      "  m(a) { this.#x; break; }"
+      "  #x;"
+      "}";
+  i::DirectHandle<i::String> source =
+      isolate->factory()->NewStringFromAsciiChecked(src);
+  i::DirectHandle<i::Script> script = isolate->factory()->NewScript(source);
+  i::UnoptimizedCompileState compile_state;
+  i::ReusableUnoptimizedCompileState reusable_state(isolate);
+  i::UnoptimizedCompileFlags flags =
+      i::UnoptimizedCompileFlags::ForScriptCompile(isolate, *script);
+  flags.set_allow_lazy_parsing(true);
+  flags.set_allow_lazy_compile(true);
+  flags.set_is_eager(false);
+  i::ParseInfo info(isolate, flags, &compile_state, &reusable_state);
+  ASSERT_FALSE(i::parsing::ParseProgram(
+      &info, script, isolate, i::parsing::ReportStatisticsMode{false}));
+  ASSERT_TRUE(info.pending_error_handler()->has_pending_error());
+  ASSERT_FALSE(info.pending_error_handler()->stack_overflow());
+  ASSERT_NE(info.script_scope()->inner_scope(), nullptr);
+  i::ClassScope* class_scope =
+      info.script_scope()->inner_scope()->AsClassScope();
+  EXPECT_EQ(class_scope->ResolvePrivateNamesPartially(), nullptr);
+  ASSERT_NE(class_scope->inner_scope(), nullptr);
+  EXPECT_EQ(class_scope->inner_scope()->AsDeclarationScope()->num_parameters(),
+            0);
+}
+
+TEST_F(ParsingTest, SkipFunctionStackOverflowResetsPrivateNameTail) {
+  i::Isolate* isolate = i_isolate();
+  i::HandleScope scope(isolate);
+  isolate->stack_guard()->SetStackLimit(i::GetCurrentStackPosition() -
+                                        128 * 1024);
+  std::string src = "class C { m(a) { this.#x; ";
+  src.append(4096, '(');
+  src.append("0");
+  src.append(4096, ')');
+  src.append("; } #x; }");
+  i::DirectHandle<i::String> source =
+      isolate->factory()->NewStringFromAsciiChecked(src.c_str());
+  i::DirectHandle<i::Script> script = isolate->factory()->NewScript(source);
+  i::UnoptimizedCompileState compile_state;
+  i::ReusableUnoptimizedCompileState reusable_state(isolate);
+  i::UnoptimizedCompileFlags flags =
+      i::UnoptimizedCompileFlags::ForScriptCompile(isolate, *script);
+  flags.set_allow_lazy_parsing(true);
+  flags.set_allow_lazy_compile(true);
+  flags.set_is_eager(false);
+  i::ParseInfo info(isolate, flags, &compile_state, &reusable_state);
+  ASSERT_FALSE(i::parsing::ParseProgram(
+      &info, script, isolate, i::parsing::ReportStatisticsMode{false}));
+  ASSERT_TRUE(info.pending_error_handler()->stack_overflow());
+  ASSERT_NE(info.script_scope()->inner_scope(), nullptr);
+  i::ClassScope* class_scope =
+      info.script_scope()->inner_scope()->AsClassScope();
+  EXPECT_EQ(class_scope->ResolvePrivateNamesPartially(), nullptr);
+  ASSERT_NE(class_scope->inner_scope(), nullptr);
+  EXPECT_EQ(class_scope->inner_scope()->AsDeclarationScope()->num_parameters(),
+            0);
+}
+
+// Regression test for crbug.com/587212490: reparsing a class member
+// initializer whose class scope and enclosing strict arrow were elided from the
+// ScopeInfo chain happens inside the (synthetic, context-less) sloppy eval
+// scope. Reparsing must not leave that deserialized scope strict.
+TEST_F(ParsingTest, ReparseClassInitializerKeepsOuterEvalScopeSloppy) {
+  i::Isolate* isolate = i_isolate();
+  i::HandleScope handle_scope(isolate);
+
+  RunJS(
+      "function f() {"
+      "  return eval(\"(() => { 'use strict'; return class {"
+      "    a = 1;"
+      "    b = (function() { return this; })();"
+      "  }; })()\");"
+      "}"
+      "var C = f();");
+
+  auto ctor = i::Cast<i::JSFunction>(v8::Utils::OpenDirectHandle(*RunJS("C")));
+  i::DirectHandle<i::Object> initializer =
+      i::JSReceiver::GetProperty(isolate, ctor,
+                                 isolate->factory()->class_fields_symbol())
+          .ToHandleChecked();
+  auto initializer_fn = i::Cast<i::JSFunction>(initializer);
+  i::Handle<i::SharedFunctionInfo> shared(initializer_fn->shared(), isolate);
+  ASSERT_TRUE(i::IsClassInitializerFunction(shared->kind()));
+
+  {
+    auto flags =
+        i::UnoptimizedCompileFlags::ForFunctionCompile(isolate, *shared);
+    i::UnoptimizedCompileState state;
+    i::ReusableUnoptimizedCompileState reusable_state(isolate);
+    i::ParseInfo info(isolate, flags, &state, &reusable_state);
+    CHECK_PARSE_FUNCTION(&info, shared, isolate);
+
+    i::DeclarationScope* initializer_scope = info.literal()->scope();
+    EXPECT_TRUE(is_strict(initializer_scope->language_mode()));
+    i::Scope* eval_scope = initializer_scope->outer_scope();
+    ASSERT_TRUE(eval_scope->is_eval_scope());
+    EXPECT_TRUE(is_sloppy(eval_scope->language_mode()));
+    EXPECT_EQ(eval_scope->start_position(), eval_scope->end_position());
+    EXPECT_FALSE(eval_scope->NeedsContext());
+  }
+
+  // Lazily recompile the initializer.
+  ASSERT_TRUE(shared->CanDiscardCompiled());
+  i::SharedFunctionInfo::DiscardCompiled(isolate, shared);
+  initializer_fn->ResetIfCodeFlushed(isolate);
+  ASSERT_FALSE(shared->is_compiled());
+
+  EXPECT_EQ(1, RunJS("new C().a")->Int32Value(context()).FromJust());
+  EXPECT_TRUE(RunJS("new C().b")->IsUndefined());
 }
 
 }  // namespace test_parsing

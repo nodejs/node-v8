@@ -5,6 +5,7 @@
 #include "src/builtins/builtins-async-gen.h"
 
 #include "src/builtins/builtins-utils-gen.h"
+#include "src/execution/microtask-queue.h"
 #include "src/heap/factory-inl.h"
 #include "src/objects/js-generator.h"
 #include "src/objects/js-promise.h"
@@ -92,6 +93,10 @@ void AsyncBuiltinsAssembler::BranchIfNonThenable(TNode<Context> context,
   TNode<HeapObject> value_heap_object = CAST(value);
   TNode<Map> value_map = LoadMap(value_heap_object);
   GotoIfNot(IsJSReceiverMap(value_map), if_non_thenable);
+  // Promises must take the slow path so PromiseResolve step 1 checks
+  // IsPromise and looks up "constructor" even if the prototype was changed
+  // to Object.prototype.
+  GotoIf(IsJSPromiseMap(value_map), if_slow);
 
   // JSReceiver: "then" is an interesting property, so the map's
   // may_have_interesting_properties bit tells us whether the object could
@@ -129,6 +134,22 @@ void AsyncBuiltinsAssembler::EnqueueAsyncResumeTask(
   CallBuiltin(Builtin::kEnqueueMicrotask, native_context, task);
 }
 
+void AsyncBuiltinsAssembler::BranchIfMicrotaskQueueEmpty(
+    TNode<NativeContext> native_context, Label* if_empty, Label* if_not_empty) {
+  TNode<RawPtrT> mq = LoadCachedMicrotaskQueue(native_context, if_not_empty,
+                                               /*populate_cache=*/false);
+  static_assert(sizeof(bool) == 1);
+  CSA_DCHECK(
+      this,
+      Word32NotEqual(
+          Load<Uint8T>(
+              mq, IntPtrConstant(MicrotaskQueue::kIsRunningMicrotasksOffset)),
+          Int32Constant(0)));
+  TNode<IntPtrT> size =
+      Load<IntPtrT>(mq, IntPtrConstant(MicrotaskQueue::kSizeOffset));
+  Branch(WordEqual(size, IntPtrConstant(0)), if_empty, if_not_empty);
+}
+
 TNode<Object> AsyncBuiltinsAssembler::Await(TNode<Context> context,
                                             TNode<JSGeneratorObject> generator,
                                             TNode<JSAny> value,
@@ -145,6 +166,14 @@ TNode<Object> AsyncBuiltinsAssembler::Await(TNode<Context> context,
   TNode<BoolT> bypass_closures = Int32FalseConstant();
   if (await_behavior == AwaitBehavior::kResumeOnly) {
     bypass_closures = Word32BinaryNot(has_instrumentation);
+#ifdef V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS
+    // With context promise hooks there is a throwaway promise (see below),
+    // which a reaction job only resolves, firing its hooks, when its handler
+    // is a closure.
+    bypass_closures = Word32And(
+        bypass_closures,
+        Word32BinaryNot(IsContextPromiseHookEnabled(promiseHookFlags)));
+#endif  // V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS
   }
 
   // Fast path for non-thenable values: skip creating a wrapper promise and
@@ -375,7 +404,7 @@ TNode<Object> AsyncBuiltinsAssembler::AwaitWithReusableClosures(
         BIND(&closures_ready);
         return std::make_pair(var_on_resolve.value(), var_on_reject.value());
       },
-      AwaitBehavior::kNormal);
+      AwaitBehavior::kResumeOnly);
 }
 
 TNode<JSFunction> AsyncBuiltinsAssembler::CreateUnwrapClosure(
